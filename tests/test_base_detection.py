@@ -1,0 +1,163 @@
+"""The tube_id base is declared and verified, never guessed.
+
+Five cases, one per branch of the cascade in ``detectors.resolve_tube_id_base``, plus the one
+that must fail rather than pick a side.
+"""
+
+import os
+import sys
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from detectors import (  # noqa: E402
+    AmbiguousTubeIdBase,
+    identify,
+    resolve_tube_id_base,
+    scan_tube_id_base,
+)
+
+N_PMT = 11146  # Super-K
+
+
+def _hits(*values):
+    return [np.array(values, dtype=np.int64)]
+
+
+# ── the cascade, in order of precedence ───────────────────────────────────────────────────
+
+def test_cli_flag_wins_over_everything():
+    d = resolve_tube_id_base({"tube_id_base": 0, "format": "watchmal_flat"},
+                             _hits(0, 5), N_PMT, cli_base=1)
+    assert (d.value, d.source) == (1, "--tube-id-base flag")
+
+
+def test_cli_flag_is_validated():
+    with pytest.raises(ValueError, match="must be 0 or 1"):
+        resolve_tube_id_base({}, _hits(1, 2), N_PMT, cli_base=2)
+
+
+def test_tube_id_base_attribute_is_used_when_there_is_no_flag():
+    # sk_sukap_*.h5 declare tube_id_base = 0, written by sk_root_to_h5.py:136.
+    d = resolve_tube_id_base({"tube_id_base": 0}, _hits(5, 6), N_PMT)
+    assert (d.value, d.source) == (0, "tube_id_base attribute")
+
+
+def test_watchmal_flat_format_attribute_implies_base_0():
+    # The pgun_ccan files carry format="watchmal_flat" and no tube_id_base; they hold
+    # WatChMaL's hit_pmt verbatim, which is 0-based. Measured: [0, 11145].
+    d = resolve_tube_id_base({"format": "watchmal_flat"}, _hits(5, 6), N_PMT)
+    assert d.value == 0
+    assert d.source == "format attribute"
+
+
+def test_format_attribute_is_accepted_as_bytes():
+    d = resolve_tube_id_base({"format": b"watchmal_flat"}, _hits(5, 6), N_PMT)
+    assert d.value == 0
+
+
+# ── the scan, which can only prove an extreme ─────────────────────────────────────────────
+
+def test_scan_proves_base_0_when_a_tube_id_of_zero_exists():
+    d = scan_tube_id_base(_hits(0, 17, 11145), N_PMT)
+    assert d.value == 0
+    assert "0-based" in d.detail
+
+
+def test_scan_proves_base_1_when_a_tube_id_equals_n_pmt():
+    d = scan_tube_id_base(_hits(1, 17, N_PMT), N_PMT)
+    assert d.value == 1
+    assert "1-based" in d.detail
+
+
+def test_scan_refuses_to_choose_when_neither_extreme_was_hit():
+    with pytest.raises(AmbiguousTubeIdBase, match="both bases fit"):
+        scan_tube_id_base(_hits(1, 17, N_PMT - 1), N_PMT)
+
+
+def test_the_ambiguity_error_names_the_flag_that_resolves_it():
+    with pytest.raises(AmbiguousTubeIdBase, match=r"--tube-id-base"):
+        scan_tube_id_base(_hits(1, 17, N_PMT - 1), N_PMT)
+
+
+def test_scan_rejects_ids_out_of_range_for_both_bases():
+    with pytest.raises(AmbiguousTubeIdBase, match="out of range for both bases"):
+        scan_tube_id_base(_hits(1, N_PMT + 5), N_PMT)
+
+
+def test_scan_refuses_an_empty_sample():
+    with pytest.raises(AmbiguousTubeIdBase, match="no hit at all"):
+        scan_tube_id_base([np.array([], dtype=np.int64)], N_PMT)
+
+
+def test_scan_accumulates_across_events():
+    # No single event reaches an extreme; together they prove 0-based.
+    arrays = [np.array([17, 200]), np.array([0, 300])]
+    assert scan_tube_id_base(arrays, N_PMT).value == 0
+
+
+# ── detector identification ───────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("n_pmt,name,sensor", [
+    (11146, "SK", 25.4),
+    (19746, "HK FD", 25.4),
+    (1843, "WCTE", 3.81),
+])
+def test_known_detectors_are_named_from_their_pmt_count(n_pmt, name, sensor):
+    det = identify(n_pmt)
+    assert det.name == name
+    assert det.sensor_radius == pytest.approx(sensor)
+
+
+def test_an_unknown_detector_is_flagged_rather_than_given_the_sk_radius():
+    det = identify(4242)
+    assert "unknown" in det.name
+    assert not np.isfinite(det.sensor_radius)
+
+
+# ── the real files, end to end ────────────────────────────────────────────────────────────
+
+REAL = [
+    ("/Users/erwan/work/mc_prods/sk_sukap_smoke/sk_sukap_e-_prompt.h5",
+     "sk_pmt_geom_dump_from_neut", 0, "tube_id_base attribute"),
+    ("/Users/erwan/work/mc_prods/sk_pgun_ccan/sk_pgun_ccan_e-_uniform_1k.h5",
+     "sk_pmt_geom_dump_from_neut", 0, "format attribute"),
+    ("/Users/erwan/work/mc_prods/wat-repo-test-datasets/h5_datasets/hkfd_e-_rwcs_1k.h5",
+     "hyperk_20inch_pmts", 1, "scan"),
+    ("/Users/erwan/work/mc_prods/wcte/WCTE_uni_iso_FC_e-_0-1000MeV_TEST.h5",
+     "wcte_mpmt_pmts", 1, "scan"),
+]
+
+
+@pytest.mark.parametrize("path,geo,base,source", REAL)
+def test_real_files_resolve_to_the_right_base_with_no_hit_lost(path, geo, base, source):
+    import h5py
+
+    geo_path = f"/Users/erwan/work/geom/{geo}.npz"
+    if not (os.path.exists(path) and os.path.exists(geo_path)):
+        pytest.skip(f"data not available: {path}")
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from event_display.geometry import SKGeometry
+    from event_display.reader_hdf5 import GhostHunterReader
+
+    geom = SKGeometry.load(geo_path, verbose=False)
+    with h5py.File(path, "r") as h:
+        names = [k for k in h.keys() if k.startswith("event_") and not k.endswith("_mask")]
+        sample = (h[n]["tube_ids"][:] for n in names[:200])
+        d = resolve_tube_id_base(h.attrs, sample, geom.max_id)
+    assert d.value == base
+    assert d.source == source
+
+    reader = GhostHunterReader(path, geom)
+    try:
+        for i in (0, 1, 2):
+            meta = reader.load_event(i)["meta"]
+            assert meta["tube_id_base"] == base
+            # The point of the whole exercise: not one hit silently dropped.
+            assert meta["n_out_of_geometry"] == 0
+    finally:
+        reader.close()

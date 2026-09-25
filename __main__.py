@@ -15,6 +15,13 @@ Options:
                           PMT hit branch set (SKDETSIM only)  [default: skam]
     --pmt-geo PATH        path to the PMT geometry NPZ  [default: per-format]
     --event N             initial event to display  [default: 0]
+    --tube-id-base {auto,0,1}
+                          tube_id base of the HDF5 (GhostHunter only)  [default: auto]
+    --keep-multihit       do not reduce a multi-hit buffer to each PMT's earliest hit
+
+`auto` resolves the base from the tube_id_base attribute, then the format attribute, then a
+scan of the data -- and fails with an explicit message when the scan cannot decide, rather
+than assuming 1-based as this display used to.
 """
 
 from __future__ import annotations
@@ -63,6 +70,11 @@ def main() -> None:
                         help="PMT geometry NPZ path  [default: per-format]")
     parser.add_argument("--event",      type=int, default=0,
                         help="Initial event index  [default: 0]")
+    parser.add_argument("--tube-id-base", default="auto", choices=["auto", "0", "1"],
+                        help="tube_id base of the HDF5, GhostHunter only  [default: auto]")
+    parser.add_argument("--keep-multihit", action="store_true",
+                        help="Keep the dense-array behaviour instead of reducing a multi-hit "
+                             "buffer to each PMT's earliest hit")
     args = parser.parse_args()
 
     fmt = _detect_format(args.file) if args.format == "auto" else args.format
@@ -78,11 +90,15 @@ def main() -> None:
 
     print(f"Loading geometry from {geo_path} …")
     geom = SKGeometry.load(geo_path)
-    print(f"  {geom.n_pmts} PMTs  R={geom.radius:.0f} cm  H={geom.height:.0f} cm")
 
     if fmt == "ghosthunter":
         print(f"Opening {args.file}  format=ghosthunter …")
-        reader = GhostHunterReader(args.file, geom)
+        base = None if args.tube_id_base == "auto" else int(args.tube_id_base)
+        try:
+            reader = GhostHunterReader(args.file, geom, tube_id_base=base,
+                                       reduce_multihit=not args.keep_multihit)
+        except ValueError as exc:
+            sys.exit(f"Cannot open {args.file}:\n  {exc}")
     else:
         print(f"Opening {args.file}  tree={args.tree}  pmt-source={args.pmt_source} …")
         reader = SKDETSIMReader(args.file, args.tree, geom, pmt_source=args.pmt_source)

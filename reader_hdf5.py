@@ -5,7 +5,9 @@ GhostHunter stores one HDF5 group per event (``event_0``, ``event_1``, …). Eac
 group holds per-hit arrays (``tube_ids`` / ``pmt_charge`` / ``pmt_time``, all of
 length ``n_digi_hits``) plus per-event scalars (``energy``, ``vertex_{x,y,z}``,
 ``particle_dir_{x,y,z}``, …). PMT positions are looked up from the same geometry
-NPZ used by the SKDETSIM reader, via ``tube_ids`` (1-based, shared ID space).
+NPZ used by the SKDETSIM reader, via ``tube_ids``, whose base is **resolved and printed** at open time rather than assumed — see
+``detectors.resolve_tube_id_base``. Super-K files are 0-based, HK and WCTE 1-based, and every
+geometry NPZ is 1-based.
 
 This reader produces the exact same ``{"charge", "time", "meta"}`` payload as
 ``SKDETSIMReader.load_event`` so the display / info-panel layer is unchanged.
@@ -17,6 +19,13 @@ Two GhostHunter schemas are handled transparently:
 
 Group names sort lexically (``event_0, event_1, event_10, …``), so events are
 indexed by their parsed integer suffix, not by listing order.
+
+A ``read_zbs`` mode-0 buffer holds several hits on the same PMT, and the display draws one
+value per PMT. Reducing to each PMT's **earliest** hit is therefore done here, explicitly:
+writing a dense array and letting the last write win showed an arbitrary hit, since
+``pmt_time`` is not sorted within an event. Measured on ``sk_sukap_e-_full.h5`` (200 events,
+774 370 hit PMTs): 82 786 PMTs, 10.69 %, carried a time later than their earliest hit, by a
+median of 8 956 ns and up to 38 093 ns.
 """
 
 from __future__ import annotations
@@ -27,7 +36,9 @@ from typing import Any
 import h5py
 import numpy as np
 
+from .detectors import resolve_tube_id_base
 from .geometry import SKGeometry
+from .reduce import earliest_per_pmt
 
 
 class GhostHunterReader:
@@ -38,6 +49,8 @@ class GhostHunterReader:
         file_path: str | Path,
         geometry: SKGeometry,
         pmt_source: str = "hits",
+        tube_id_base: int | None = None,
+        reduce_multihit: bool = True,
     ) -> None:
         self.path = Path(file_path)
         self._geom = geometry
@@ -66,6 +79,22 @@ class GhostHunterReader:
             )
 
         self._keys = set(self._file[self._event_names[0]].keys())
+        self._reduce_multihit = reduce_multihit
+
+        # Resolve the tube_id base: CLI flag, then the tube_id_base attribute, then the
+        # format attribute, then a scan -- and an explicit error if the scan is ambiguous.
+        # The scan samples the first 200 events, enough to reach a tube_id of 0 or of n_pmt.
+        sample = (self._file[n]["tube_ids"][:] for n in self._event_names[:200])
+        decision = resolve_tube_id_base(self._file.attrs, sample, self._geom.max_id,
+                                        cli_base=tube_id_base)
+        self._base = decision.value
+        print(f"[reader_hdf5] {self.path.name}: {decision}")
+        print(f"[reader_hdf5] {self._n_events} events, geometry {self._geom.detector} "
+              f"({self._geom.max_id} PMTs), multi-hit reduction "
+              f"{'on (earliest per PMT)' if reduce_multihit else 'OFF'}")
+
+        # Reported once, loudly: an unmapped hit is a configuration error, never noise.
+        self._warned_out_of_geometry = False
 
     def set_pmt_source(self, source: str) -> bool:
         """GhostHunter has a single hit set — no alternate source to switch to."""
@@ -96,14 +125,32 @@ class GhostHunterReader:
         charges  = g["pmt_charge"][:].astype(np.float32)
         times    = g["pmt_time"][:].astype(np.float32)
 
-        # Dense arrays indexed by tube_id (index 0 = dummy), as the display expects.
+        # File base -> the geometry's 1-based row index.
+        rows = tube_ids + (1 - self._base)
+
+        # Dense arrays indexed by geometry tube_id (index 0 = dummy), as the display expects.
         N = self._geom.max_id + 1
         charge_dense = np.zeros(N, dtype=np.float32)
         time_dense   = np.full(N, np.inf, dtype=np.float32)
 
-        mask = (tube_ids >= 1) & (tube_ids <= N - 1)
-        charge_dense[tube_ids[mask]] = charges[mask]
-        time_dense[tube_ids[mask]]   = times[mask]
+        mask = (rows >= 1) & (rows <= N - 1)
+        n_out = int((~mask).sum())
+        if n_out and not self._warned_out_of_geometry:
+            self._warned_out_of_geometry = True
+            bad = np.unique(tube_ids[~mask])[:10]
+            print(f"[reader_hdf5] WARNING event {idx}: {n_out}/{tube_ids.size} hits fall "
+                  f"outside the geometry after applying base={self._base}. First offending "
+                  f"tube_ids: {bad.tolist()}. Valid file range for this base is "
+                  f"[{self._base}, {self._base + N - 2}]. This is a base or geometry "
+                  f"mismatch, not noise -- check --tube-id-base and --pmt-geo.")
+
+        rows_k, times_k, charges_k = rows[mask], times[mask], charges[mask]
+        n_dropped = 0
+        if self._reduce_multihit:
+            rows_k, times_k, charges_k, n_dropped = earliest_per_pmt(
+                rows_k, times_k, charges_k)
+        charge_dense[rows_k] = charges_k
+        time_dense[rows_k]   = times_k
 
         meta: dict[str, Any] = {
             "event_idx":    idx,
@@ -111,6 +158,9 @@ class GhostHunterReader:
             "dwall":        self._scalar(g, "dwall"),
             "towall":       self._scalar(g, "towall"),
             "nhits":        int(tube_ids.size),
+            "n_repeats_dropped": n_dropped,
+            "n_out_of_geometry": n_out,
+            "tube_id_base": self._base,
             "n_digi_hits":  int(self._scalar(g, "n_digi_hits", default=tube_ids.size)),
             "trigger_time": self._scalar(g, "trigger_time", alt="t0"),
             "event_type":   int(self._scalar(g, "event_type", default=-1)),

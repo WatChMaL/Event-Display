@@ -1,7 +1,13 @@
 """
-SK PMT geometry — loaded from pmt_geom.npz.
+Water-Cherenkov PMT geometry — loaded from a geometry NPZ.
 
 NPZ format:  tube_id (int32, 1-based)  ·  position (N×3, cm)  ·  direction (N×3)
+             region (N,) int, optional  ·  region_names, optional
+
+The same three keys carry SK (11 146 PMTs), HK FD (19 746) and WCTE (1 843), so one loader
+serves all three; the detector is identified from the PMT count. HK and WCTE additionally carry
+`region`, which is authoritative for the barrel/cap split and replaces the radius heuristic
+wherever it exists.
 
 All coordinates are kept in cm.
 2D unwrap convention (barrel / top cap / bottom cap):
@@ -12,10 +18,12 @@ All coordinates are kept in cm.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
+
+from .detectors import identify
 
 
 @dataclass
@@ -29,10 +37,14 @@ class SKGeometry:
 
     radius:       float      # barrel radius cm
     height:       float      # full height cm
-    sensor_radius: float = 25.4   # PMT radius cm (SK 20-inch)
+    sensor_radius: float = 25.4   # PMT radius cm, for drawing
+    detector:     str = ""        # "SK", "HK FD", "WCTE", or "unknown (N PMTs)"
+    region_source: str = ""       # how barrel/cap was decided
+    n_region_disagree: int = 0    # PMTs where the heuristic differs from `region`
 
     @classmethod
-    def load(cls, path: str | Path, sensor_radius: float = 25.4) -> "SKGeometry":
+    def load(cls, path: str | Path, sensor_radius: float | None = None,
+             verbose: bool = True) -> "SKGeometry":
         f    = np.load(path, allow_pickle=False)
         ids  = f["tube_id"].astype(int)          # (N,)
         pos  = f["position"].astype(np.float64)  # (N, 3)
@@ -44,21 +56,59 @@ class SKGeometry:
         positions[ids]  = pos
         directions[ids] = dirs
 
-        # Classify PMTs: barrel vs caps
         R = np.sqrt(pos[:, 0]**2 + pos[:, 1]**2)
-        R_max = R.max()
-        barrel_mask = R > 0.9 * R_max                   # large R → barrel
+
+        # Barrel vs caps. The HK and WCTE NPZs carry an authoritative `region` field
+        # (region_names = [barrel, top_cap, bottom_cap]); the SK dump does not, and there the
+        # R > 0.9 R_max heuristic is exact -- its caps all sit at |z| = 1810.0 cm.
+        # Where both exist they disagree, and not marginally: 1 096 of 19 746 PMTs on HK FD
+        # (5.55 %) and 45 of 1 843 on WCTE (2.44 %). Those are cap PMTs at large R, which the
+        # heuristic sends to the barrel rectangle at a z outside its own range -- off-frame.
+        heuristic = np.where(R > 0.9 * R.max(), 0, np.where(pos[:, 2] > 0, 1, 2))
+        if "region" in f:
+            per_pmt = f["region"].astype(np.int8)
+            source = "region field"
+            n_disagree = int((per_pmt != heuristic).sum())
+        else:
+            per_pmt = heuristic.astype(np.int8)
+            source = "R > 0.9 R_max heuristic (no region field in the NPZ)"
+            n_disagree = 0
 
         case_arr = np.zeros(N, dtype=np.int8)
-        # Top: not barrel, z > 0
-        case_arr[ids[~barrel_mask & (pos[:, 2] > 0)]]  = 1
-        # Bottom: not barrel, z <= 0
-        case_arr[ids[~barrel_mask & (pos[:, 2] <= 0)]] = 2
+        case_arr[ids] = per_pmt
 
-        # Infer cylinder dimensions from actual positions
-        radius = float(np.mean(R[barrel_mask]))
+        # Cylinder dimensions, from the barrel PMTs only -- with the heuristic on HK FD the
+        # barrel set is polluted by cap PMTs and the mean radius comes out biased low.
+        barrel = per_pmt == 0
+        radius = float(np.mean(R[barrel]))
         z_all  = pos[:, 2]
         height = float(z_all.max() - z_all.min())
+
+        det = identify(N - 1)
+        if sensor_radius is None:
+            sensor_radius = det.sensor_radius
+            if not np.isfinite(sensor_radius):
+                # Unknown detector: half the median nearest-neighbour spacing, so drawn
+                # sensors touch without overlapping. Sampled, the full matrix being O(N^2).
+                rng = np.random.default_rng(0)
+                sample = rng.choice(pos.shape[0], size=min(400, pos.shape[0]), replace=False)
+                nn = [np.partition(np.linalg.norm(pos - pos[i], axis=1), 1)[1] for i in sample]
+                sensor_radius = float(np.median(nn) / 2.0)
+                det = replace(det, note=(det.note + "; radius from half the PMT spacing").strip("; "))
+
+        if verbose:
+            n_bar, n_top, n_bot = (int((per_pmt == k).sum()) for k in (0, 1, 2))
+            print(f"[geometry] {det.name}: {ids.size} PMTs, tube_id [{ids.min()}, {ids.max()}]")
+            print(f"[geometry] barrel/cap from the {source}: "
+                  f"barrel {n_bar}, top {n_top}, bottom {n_bot}")
+            if "region" in f:
+                pct = 100.0 * n_disagree / max(ids.size, 1)
+                verdict = ("the heuristic agrees" if n_disagree == 0
+                           else "the heuristic would have misplaced them")
+                print(f"[geometry] heuristic disagrees on {n_disagree} PMTs "
+                      f"({pct:.2f} %) -- {verdict}")
+            print(f"[geometry] R={radius:.1f} cm  H={height:.1f} cm  "
+                  f"sensor r={sensor_radius:.2f} cm ({det.note})")
 
         pos_2d = cls._compute_2d(positions, case_arr, radius, height)
 
@@ -66,6 +116,7 @@ class SKGeometry:
             positions=positions, directions=directions,
             tube_ids=ids, case=case_arr, pos_2d=pos_2d,
             radius=radius, height=height, sensor_radius=sensor_radius,
+            detector=det.name, region_source=source, n_region_disagree=n_disagree,
         )
 
     # ── geometry helpers ──────────────────────────────────────────────────────
