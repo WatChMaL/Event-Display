@@ -11,10 +11,16 @@ hits of PMT 0 without a word and drew every other hit one PMT low: ~70 cm in the
 10 m for the ~1.7 % of hits sitting on a barrel/cap boundary.
 
 The base is therefore **declared, then verified** — never inferred silently. The cascade is:
-CLI flag, then the ``tube_id_base`` root attribute, then the ``format`` attribute, then a scan
-of the data, and **an explicit error when the scan is ambiguous**. A scan can only ever prove
-0-based (a tube_id of 0 exists) or 1-based (a tube_id equal to n_pmt exists); when neither
+CLI flag, then the ``tube_id_base`` root attribute, then the legacy ``format`` attribute, then a
+scan of the data, and **an explicit error when the scan is ambiguous**. A scan can only ever
+prove 0-based (a tube_id of 0 exists) or 1-based (a tube_id equal to n_pmt exists); when neither
 extreme was hit, both bases fit the data and no amount of staring at it helps.
+
+``format="watchmal_flat"`` on a hierarchical file marks a legacy pgun_ccan file (pre
+2026-09-26) whose hits were copied verbatim from WatChMaL's 0-based ``hit_pmt``; newer files
+carry ``tube_id_base`` explicitly instead. A ``tube_id_base`` other than 0 alongside that
+legacy ``format`` attribute is a contradiction in the file, not a tie to break, and is refused
+rather than silently preferring one of the two.
 
 **The sensor radius.** The previous default was the SK 20-inch radius, 25.4 cm, for every
 detector — 6.7 times too large for a WCTE 3-inch mPMT tube. Measured nearest-neighbour PMT
@@ -110,28 +116,41 @@ def scan_tube_id_base(tube_id_arrays: Iterable[np.ndarray], n_pmt: int) -> BaseD
     )
 
 
+def _text(value: Any) -> Any:
+    """Decode a bytes-valued HDF5 attribute to str; pass through anything else unchanged."""
+    return value.decode() if isinstance(value, bytes) else value
+
+
 def resolve_tube_id_base(
     attrs: Mapping[str, Any],
     tube_id_arrays: Iterable[np.ndarray],
     n_pmt: int,
     cli_base: int | None = None,
 ) -> BaseDecision:
-    """CLI flag, then tube_id_base, then format, then a scan of the data, then an error."""
+    """CLI flag, then tube_id_base, then the legacy format rung, then a scan, then an error."""
     if cli_base is not None:
         if cli_base not in (0, 1):
             raise ValueError(f"--tube-id-base must be 0 or 1, got {cli_base!r}")
         return BaseDecision(cli_base, "--tube-id-base flag")
 
     if "tube_id_base" in attrs:
-        return BaseDecision(int(attrs["tube_id_base"]), "tube_id_base attribute")
+        base = int(attrs["tube_id_base"])
+        legacy = attrs.get("format")
+        if legacy is not None and _text(legacy) == "watchmal_flat" and base != 0:
+            raise ValueError(
+                f"tube_id_base={base} contradicts the legacy format='watchmal_flat' attribute, "
+                f"which marks hits copied verbatim from WatChMaL's 0-based hit_pmt. Fix the "
+                f"file rather than picking one of the two."
+            )
+        return BaseDecision(base, "tube_id_base attribute")
 
+    # Legacy rung: format="watchmal_flat" on a hierarchical file = legacy pgun_ccan (pre
+    # 2026-09-26), hit_pmt copied verbatim, 0-based.
     fmt = attrs.get("format")
-    if isinstance(fmt, bytes):
-        fmt = fmt.decode()
-    if fmt == "watchmal_flat":
+    if fmt is not None and _text(fmt) == "watchmal_flat":
         # hy_flat_to_hier_hdf5.py copies WatChMaL's hit_pmt straight into tube_ids, and
         # WatChMaL's hit_pmt is 0-based. Measured on the pgun_ccan files: [0, 11145].
-        return BaseDecision(0, "format attribute",
+        return BaseDecision(0, "legacy format attribute",
                             'format="watchmal_flat" carries WatChMaL hit_pmt, 0-based')
 
     return scan_tube_id_base(tube_id_arrays, n_pmt)

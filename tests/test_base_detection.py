@@ -47,15 +47,28 @@ def test_tube_id_base_attribute_is_used_when_there_is_no_flag():
 
 def test_watchmal_flat_format_attribute_implies_base_0():
     # The pgun_ccan files carry format="watchmal_flat" and no tube_id_base; they hold
-    # WatChMaL's hit_pmt verbatim, which is 0-based. Measured: [0, 11145].
+    # WatChMaL's hit_pmt verbatim, which is 0-based. Measured: [0, 11145]. `format` is now a
+    # legacy rung, superseded by the explicit tube_id_base attribute when both are present.
     d = resolve_tube_id_base({"format": "watchmal_flat"}, _hits(5, 6), N_PMT)
     assert d.value == 0
-    assert d.source == "format attribute"
+    assert d.source == "legacy format attribute"
 
 
 def test_format_attribute_is_accepted_as_bytes():
     d = resolve_tube_id_base({"format": b"watchmal_flat"}, _hits(5, 6), N_PMT)
     assert d.value == 0
+
+
+def test_tube_id_base_contradicting_legacy_format_raises():
+    with pytest.raises(ValueError, match="contradicts"):
+        resolve_tube_id_base({"tube_id_base": 1, "format": "watchmal_flat"}, _hits(5, 6), N_PMT)
+
+
+def test_patched_file_is_read_through_tube_id_base():
+    d = resolve_tube_id_base({"tube_id_base": 0, "layout": "hierarchical",
+                              "source_format": "watchmal_flat", "format": "watchmal_flat"},
+                             _hits(5, 6), N_PMT)
+    assert (d.value, d.source) == (0, "tube_id_base attribute")
 
 
 # ── the scan, which can only prove an extreme ─────────────────────────────────────────────
@@ -123,7 +136,7 @@ REAL = [
     ("/Users/erwan/work/mc_prods/sk_sukap_smoke/sk_sukap_e-_prompt.h5",
      "sk_pmt_geom_dump_from_neut", 0, "tube_id_base attribute"),
     ("/Users/erwan/work/mc_prods/sk_pgun_ccan/sk_pgun_ccan_e-_uniform_1k.h5",
-     "sk_pmt_geom_dump_from_neut", 0, "format attribute"),
+     "sk_pmt_geom_dump_from_neut", 0, "legacy format attribute"),
     ("/Users/erwan/work/mc_prods/wat-repo-test-datasets/h5_datasets/hkfd_e-_rwcs_1k.h5",
      "hyperk_20inch_pmts", 1, "scan"),
     ("/Users/erwan/work/mc_prods/wcte/WCTE_uni_iso_FC_e-_0-1000MeV_TEST.h5",
