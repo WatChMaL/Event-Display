@@ -9,6 +9,10 @@ NPZ used by the SKDETSIM reader, via ``tube_ids``, whose base is **resolved and 
 ``detectors.resolve_tube_id_base``. Super-K files are 0-based, HK and WCTE 1-based, and every
 geometry NPZ is 1-based.
 
+A ``layout`` root attribute other than ``"hierarchical"`` is refused at open time -- this
+reader only walks ``event_<i>`` groups. A file with no ``layout`` attribute at all still
+opens: legacy files (pre 2026-09-26) never had one.
+
 This reader produces the exact same ``{"charge", "time", "meta"}`` payload as
 ``SKDETSIMReader.load_event`` so the display / info-panel layer is unchanged.
 
@@ -36,7 +40,7 @@ from typing import Any
 import h5py
 import numpy as np
 
-from .detectors import resolve_tube_id_base
+from .detectors import _text, resolve_tube_id_base
 from .geometry import SKGeometry
 from .reduce import earliest_per_pmt
 
@@ -81,8 +85,20 @@ class GhostHunterReader:
         self._keys = set(self._file[self._event_names[0]].keys())
         self._reduce_multihit = reduce_multihit
 
+        # This reader only knows how to walk event_<i> groups. A layout attribute that says
+        # otherwise is refused rather than read anyway; a file with no layout attribute at
+        # all still opens -- legacy files (pre 2026-09-26) never had one.
+        layout = self._file.attrs.get("layout")
+        if layout is not None and _text(layout) != "hierarchical":
+            raise ValueError(
+                f"{self.path}: layout={_text(layout)!r} is not 'hierarchical'. "
+                f"GhostHunterReader only reads hierarchical event_<i> groups; a flat file "
+                f"needs a different reader."
+            )
+
         # Resolve the tube_id base: CLI flag, then the tube_id_base attribute, then the
-        # format attribute, then a scan -- and an explicit error if the scan is ambiguous.
+        # legacy format attribute, then a scan -- and an explicit error if the scan is
+        # ambiguous.
         # The scan samples the first 200 events, enough to reach a tube_id of 0 or of n_pmt.
         sample = (self._file[n]["tube_ids"][:] for n in self._event_names[:200])
         decision = resolve_tube_id_base(self._file.attrs, sample, self._geom.max_id,

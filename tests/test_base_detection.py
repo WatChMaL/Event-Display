@@ -130,6 +130,59 @@ def test_an_unknown_detector_is_flagged_rather_than_given_the_sk_radius():
     assert not np.isfinite(det.sensor_radius)
 
 
+# ── the layout guard in the HDF5 reader ───────────────────────────────────────────────────
+
+def _write_minimal_hierarchical_h5(path, layout=None):
+    """A single-event hierarchical file, just enough for GhostHunterReader to open it.
+
+    The layout guard fires before the geometry is ever touched, so the reader is given a
+    dummy stand-in for it rather than loading one of the real geometry NPZs.
+    """
+    import h5py
+
+    with h5py.File(path, "w") as h:
+        if layout is not None:
+            h.attrs["layout"] = layout
+        g = h.create_group("event_0")
+        g.create_dataset("tube_ids", data=np.array([1, 2], dtype=np.int64))
+        g.create_dataset("pmt_charge", data=np.array([1.0, 2.0], dtype=np.float32))
+        g.create_dataset("pmt_time", data=np.array([1.0, 2.0], dtype=np.float32))
+
+
+def test_reader_refuses_a_declared_non_hierarchical_layout(tmp_path):
+    path = tmp_path / "flat_layout.h5"
+    _write_minimal_hierarchical_h5(path, layout="flat")
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from event_display.reader_hdf5 import GhostHunterReader
+
+    with pytest.raises(ValueError, match="layout"):
+        GhostHunterReader(str(path), geometry=object())
+
+
+def test_reader_opens_a_file_with_no_layout_attribute_at_all(tmp_path):
+    # Legacy files have no `layout` attribute; the guard must not require one. A stand-in
+    # geometry (just the two attributes the reader touches before load_event) keeps this test
+    # from depending on a real geometry NPZ, which can be avoided since tube_id_base is given
+    # explicitly here.
+    import types
+
+    path = tmp_path / "no_layout.h5"
+    _write_minimal_hierarchical_h5(path, layout=None)
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from event_display.reader_hdf5 import GhostHunterReader
+
+    geom = types.SimpleNamespace(max_id=2, detector="dummy")
+    reader = GhostHunterReader(str(path), geom, tube_id_base=0)
+    try:
+        assert reader.n_events == 1
+    finally:
+        reader.close()
+
+
 # ── the real files, end to end ────────────────────────────────────────────────────────────
 
 REAL = [
