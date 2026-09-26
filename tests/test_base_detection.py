@@ -183,6 +183,53 @@ def test_reader_opens_a_file_with_no_layout_attribute_at_all(tmp_path):
         reader.close()
 
 
+def test_reader_refuses_a_declared_flat_layout_even_with_no_event_groups(tmp_path):  # C1
+    """The layout guard must fire before the "no event_<i> groups" check: a file that
+    declares layout="flat" (or anything not "hierarchical") and also happens to have no
+    event_<i> group at all must still raise the informative layout ValueError, not the
+    generic "No event_<i> groups found" KeyError -- the two failures look similar from the
+    caller's side, but only one of them says which reader the file actually needs."""
+    import h5py
+
+    path = tmp_path / "flat_no_events.h5"
+    with h5py.File(path, "w") as h:
+        h.attrs["layout"] = "flat"  # no event_<i> groups at all
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from event_display.reader_hdf5 import GhostHunterReader
+
+    with pytest.raises(ValueError, match="layout"):
+        GhostHunterReader(str(path), geometry=object())
+
+
+def test_reader_closes_the_file_handle_when_the_constructor_raises(tmp_path):  # C1
+    import h5py
+
+    path = tmp_path / "flat_no_events.h5"
+    with h5py.File(path, "w") as h:
+        h.attrs["layout"] = "flat"
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    from event_display.reader_hdf5 import GhostHunterReader
+
+    opened: list[h5py.File] = []
+    real_init = h5py.File.__init__
+
+    def spy_init(self, *a, **kw):
+        real_init(self, *a, **kw)
+        opened.append(self)
+
+    with pytest.MonkeyPatch().context() as mp:
+        mp.setattr(h5py.File, "__init__", spy_init)
+        with pytest.raises(ValueError, match="layout"):
+            GhostHunterReader(str(path), geometry=object())
+
+    assert len(opened) == 1
+    assert not bool(opened[0])  # h5py.File.__bool__ is False once the handle is closed
+
+
 # ── the real files, end to end ────────────────────────────────────────────────────────────
 
 REAL = [

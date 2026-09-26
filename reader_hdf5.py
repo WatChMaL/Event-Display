@@ -63,54 +63,60 @@ class GhostHunterReader:
         self._pmt_source = pmt_source
 
         self._file = h5py.File(str(self.path), "r", locking=False)
+        try:
+            # This reader only knows how to walk event_<i> groups. A layout attribute that
+            # says otherwise is refused rather than read anyway -- checked FIRST, before the
+            # "no event_<i> groups" check below, so a file that is both declared non-
+            # hierarchical AND happens to have no event group raises the informative layout
+            # error rather than a generic KeyError. A file with no layout attribute at all
+            # still opens -- legacy files (pre 2026-09-26) never had one.
+            layout = self._file.attrs.get("layout")
+            if layout is not None and _text(layout) != "hierarchical":
+                raise ValueError(
+                    f"{self.path}: layout={_text(layout)!r} is not 'hierarchical'. "
+                    f"GhostHunterReader only reads hierarchical event_<i> groups; a flat "
+                    f"file needs a different reader."
+                )
 
-        # Index events by their integer suffix (listing order is lexical).
-        pairs: list[tuple[int, str]] = []
-        for name in self._file.keys():
-            if not name.startswith("event_") or name.endswith("_mask"):
-                continue
-            suffix = name[len("event_"):]
-            if suffix.isdigit():
-                pairs.append((int(suffix), name))
-        pairs.sort(key=lambda t: t[0])
-        self._event_names = [name for _, name in pairs]
-        self._n_events = len(self._event_names)
+            # Index events by their integer suffix (listing order is lexical).
+            pairs: list[tuple[int, str]] = []
+            for name in self._file.keys():
+                if not name.startswith("event_") or name.endswith("_mask"):
+                    continue
+                suffix = name[len("event_"):]
+                if suffix.isdigit():
+                    pairs.append((int(suffix), name))
+            pairs.sort(key=lambda t: t[0])
+            self._event_names = [name for _, name in pairs]
+            self._n_events = len(self._event_names)
 
-        if self._n_events == 0:
-            raise KeyError(
-                f"No 'event_<i>' groups found in {self.path}. "
-                f"Top-level keys: {list(self._file.keys())[:10]}"
-            )
+            if self._n_events == 0:
+                raise KeyError(
+                    f"No 'event_<i>' groups found in {self.path}. "
+                    f"Top-level keys: {list(self._file.keys())[:10]}"
+                )
 
-        self._keys = set(self._file[self._event_names[0]].keys())
-        self._reduce_multihit = reduce_multihit
+            self._keys = set(self._file[self._event_names[0]].keys())
+            self._reduce_multihit = reduce_multihit
 
-        # This reader only knows how to walk event_<i> groups. A layout attribute that says
-        # otherwise is refused rather than read anyway; a file with no layout attribute at
-        # all still opens -- legacy files (pre 2026-09-26) never had one.
-        layout = self._file.attrs.get("layout")
-        if layout is not None and _text(layout) != "hierarchical":
-            raise ValueError(
-                f"{self.path}: layout={_text(layout)!r} is not 'hierarchical'. "
-                f"GhostHunterReader only reads hierarchical event_<i> groups; a flat file "
-                f"needs a different reader."
-            )
+            # Resolve the tube_id base: CLI flag, then the tube_id_base attribute, then the
+            # legacy format attribute, then a scan -- and an explicit error if the scan is
+            # ambiguous.
+            # The scan samples the first 200 events, enough to reach a tube_id of 0 or n_pmt.
+            sample = (self._file[n]["tube_ids"][:] for n in self._event_names[:200])
+            decision = resolve_tube_id_base(self._file.attrs, sample, self._geom.max_id,
+                                            cli_base=tube_id_base)
+            self._base = decision.value
+            print(f"[reader_hdf5] {self.path.name}: {decision}")
+            print(f"[reader_hdf5] {self._n_events} events, geometry {self._geom.detector} "
+                  f"({self._geom.max_id} PMTs), multi-hit reduction "
+                  f"{'on (earliest per PMT)' if reduce_multihit else 'OFF'}")
 
-        # Resolve the tube_id base: CLI flag, then the tube_id_base attribute, then the
-        # legacy format attribute, then a scan -- and an explicit error if the scan is
-        # ambiguous.
-        # The scan samples the first 200 events, enough to reach a tube_id of 0 or of n_pmt.
-        sample = (self._file[n]["tube_ids"][:] for n in self._event_names[:200])
-        decision = resolve_tube_id_base(self._file.attrs, sample, self._geom.max_id,
-                                        cli_base=tube_id_base)
-        self._base = decision.value
-        print(f"[reader_hdf5] {self.path.name}: {decision}")
-        print(f"[reader_hdf5] {self._n_events} events, geometry {self._geom.detector} "
-              f"({self._geom.max_id} PMTs), multi-hit reduction "
-              f"{'on (earliest per PMT)' if reduce_multihit else 'OFF'}")
-
-        # Reported once, loudly: an unmapped hit is a configuration error, never noise.
-        self._warned_out_of_geometry = False
+            # Reported once, loudly: an unmapped hit is a configuration error, never noise.
+            self._warned_out_of_geometry = False
+        except Exception:
+            self._file.close()
+            raise
 
     def set_pmt_source(self, source: str) -> bool:
         """GhostHunter has a single hit set — no alternate source to switch to."""
