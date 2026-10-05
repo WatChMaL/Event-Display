@@ -19,8 +19,8 @@ Options:
                           tube_id base of the HDF5 (GhostHunter only)  [default: auto]
     --keep-multihit       do not reduce a multi-hit buffer to each PMT's earliest hit
 
-`auto` resolves the base from the tube_id_base attribute, then the format attribute, then a
-scan of the data -- and fails with an explicit message when the scan cannot decide, rather
+`auto` resolves the base from the tube_id_base attribute, then the legacy format attribute, then
+a scan of the data -- and fails with an explicit message when the scan cannot decide, rather
 than assuming 1-based as this display used to.
 """
 
