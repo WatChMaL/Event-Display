@@ -33,7 +33,8 @@ def test_mapping(geom_npz, mapping_npz, tmp_path):
     g = Geometry.load(geom_npz, mapping=mapping_npz, verbose=False)
     assert "cnn" in g.projections and g.image_shape == (8, 12)
     xy = g.positions_2d("cnn")
-    assert xy[1].tolist() == [0.0, -2.0]               # PMT 1: row 2, col 0
+    assert xy[1].tolist() == [0.5, 2.5]                # PMT 1: row 2, col 0 -> pixel centre
+    assert g.plot_bounds("cnn") == (0.0, 12.0, 0.0, 8.0)
     bad = tmp_path / "bad.npz"
     np.savez(bad, pmt_image_positions=np.zeros((10, 2)))
     with pytest.raises(ValueError, match="not the same detector"):

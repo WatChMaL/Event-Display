@@ -108,7 +108,7 @@ def _viridis(x):
 
 
 def _rgb2d(widget, i):
-    c = widget._scatter.points()[i].brush().color()
+    c = widget._layer._scatter.points()[i].brush().color()
     return np.array([c.red(), c.green(), c.blue()])
 
 
@@ -132,6 +132,25 @@ def test_2d_and_3d_draw_the_prepared_colours(app, geometry):
     np.testing.assert_allclose(_rgb2d(w2, 1), _viridis(1.0), atol=2)
     np.testing.assert_allclose(_rgb3d(w3, 0), _viridis(0.5), atol=2)
     assert tuple(w2._cbar.levels()) == (0.0, 10.0)
+
+
+@pytest.mark.qt
+def test_cnn_projection_paints_one_pixel_per_pmt(app, geom_npz, mapping_npz):
+    from watchmal_display.geometry import Geometry
+    from watchmal_display.qt.view2d import View2D
+    g = Geometry.load(geom_npz, mapping=mapping_npz, verbose=False)
+    charge = np.zeros(g.n_rows, np.float32)
+    time = np.full(g.n_rows, np.inf, np.float32)
+    charge[[1, 2]], time[[1, 2]] = (5.0, 50.0), (900.0, 910.0)
+    w = View2D()
+    w.set_geometry(g, "cnn")
+    w.draw(prepare(charge, time, g.tube_ids, charge_max=10.0))
+    img = w._layer._image.image                      # (rows, cols, 4), row-major
+    assert img.shape[:2] == g.image_shape
+    np.testing.assert_allclose(img[2, 0, :3], _viridis(0.5), atol=2)   # PMT 1: row 2, col 0
+    np.testing.assert_allclose(img[2, 1, :3], _viridis(1.0), atol=2)
+    assert img[0, 0, 3] == 0                         # no PMT there: transparent
+    assert w._layer._pixel_row[2, 1] == 2
 
 
 # ── main window ───────────────────────────────────────────────────────────────

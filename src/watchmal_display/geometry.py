@@ -23,8 +23,9 @@ Two 2D projections:
     top cap:  x = −y,          y =  x + z_max + R
     bot cap:  x = −y,          y = −x + z_min − R
 * ``cnn`` — the CNN input image of WatChMaL (``pmt_image_positions`` of a mapping NPZ, one
-  (row, column) per 0-based PMT id): x = column, y = −row, so the image reads top-down as the
-  network sees it. Attach it with :meth:`Geometry.with_image_mapping`.
+  (row, column) per 0-based PMT id), drawn with x = column and y = row: image rows grow with z
+  on the HK mapping (top cap ~ row 222, bottom cap ~ row 52 of 274), so the detector stands
+  upright. Positions are pixel centres. Attach it with :meth:`Geometry.with_image_mapping`.
 """
 
 from __future__ import annotations
@@ -136,8 +137,8 @@ class Geometry:
             raise ValueError(f"{path}: {rc.shape[0]} PMTs in the mapping, {self.max_id} in the "
                              f"geometry {self.path}: not the same detector")
         image = np.full((self.max_id + 1, 2), np.nan)
-        image[1:, 0] = rc[:, 1]
-        image[1:, 1] = -rc[:, 0]
+        image[1:, 0] = rc[:, 1] + 0.5          # pixel centres: x = column, y = row
+        image[1:, 1] = rc[:, 0] + 0.5
         shape = (int(rc[:, 0].max()) + 1, int(rc[:, 1].max()) + 1)
         if verbose:
             print(f"[Geometry] CNN mapping {path}: image {shape[0]} x {shape[1]}")
@@ -195,9 +196,8 @@ class Geometry:
                     ) -> tuple[float, float, float, float]:
         """(x_min, x_max, y_min, y_max) of the layout."""
         if projection == "cnn":
-            p = self.positions_2d("cnn")[self.tube_ids]
-            return (float(p[:, 0].min()) - 1, float(p[:, 0].max()) + 1,
-                    float(p[:, 1].min()) - 1, float(p[:, 1].max()) + 1)
+            n_rows, n_cols = self.image_shape
+            return 0.0, float(n_cols), 0.0, float(n_rows)
         x = np.pi * self.radius + pad
         return -x, x, self.z_min - 2 * self.radius - pad, self.z_max + 2 * self.radius + pad
 

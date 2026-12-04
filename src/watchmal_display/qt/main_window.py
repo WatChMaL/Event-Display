@@ -40,6 +40,7 @@ from ..scale import displayed, n_saturated, prepare, shared_levels, suggested_ma
 from .histograms import HistogramPanel
 from .info_panel import InfoPanel
 from .multi_panel import PanelGrid
+from .rings_view import RingsView
 from .scale_panel import ScalePanel
 from .side_panel import Collapsible, button, button_grid, toggle
 from .theme import CMAPS, set_dark
@@ -75,6 +76,7 @@ class MainWindow(QMainWindow):
         self._rings_hidden: set = set()
         self._rings_prev_view = rings_view
         self._rings_keys: list[tuple] = []
+        self._selected_row = -1
 
         self._timer = QTimer(self)
         self._timer.setInterval(40)
@@ -84,10 +86,12 @@ class MainWindow(QMainWindow):
         self._view2d = View2D()
         self._view3d = View3D()
         self._grid = PanelGrid()
-        for w in (self._view2d, self._grid):
+        self._rings = RingsView()
+        for w in (self._view2d, self._grid, self._rings):
             w.pmtClicked.connect(self._on_pmt_clicked)
         self._grid.panelClicked.connect(self._on_panel_clicked)
-        self._grid.panelDoubleClicked.connect(self._on_panel_double_clicked)
+        self._rings.panelDoubleClicked.connect(self._on_panel_double_clicked)
+        self._rings_pos: list[tuple[int, int]] = []
         self._info = InfoPanel()
         self._scale = ScalePanel()
         self._scale.changed.connect(self._on_scale_changed)
@@ -100,14 +104,19 @@ class MainWindow(QMainWindow):
         if self._view == "rings" and not self._has_rings:
             print("[viewer] no sub-events in this file: 'rings' view unavailable, using 2d")
             self._view = "2d"
+        if self._has_rings:            # the multi-ring display's defaults: log scale, plasma
+            self._log = True
+            self._cmap_i = [n for _, n in CMAPS].index("plasma")
 
         self._build_ui()
         self._shortcuts()
-        for v in (self._view2d, self._view3d, self._grid):
+        for v in (self._view2d, self._view3d, self._grid, self._rings):
             v.set_theme(self._dark)
+            v.set_colormap(CMAPS[self._cmap_i][1])
         self._view2d.set_geometry(self.geom, self._projection)
         self._view3d.set_geometry(self.geom)
         self._grid.set_geometry(self.geom, self._projection)
+        self._rings.set_geometry(self.geom, self._projection)
         self._hist.set_theme(self._dark)
         self._set_view(self._view)
         self.load_event(0)
@@ -123,17 +132,17 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_navbar())
 
         self._stack = QStackedWidget()
-        for w in (self._view2d, self._view3d, self._grid):
+        for w in (self._view2d, self._view3d, self._grid, self._rings):
             self._stack.addWidget(w)
 
         p = self
         self.btn_charge = toggle("Charge", lambda: p.set_quantity("charge"), True, "C")
         self.btn_time = toggle("Time", lambda: p.set_quantity("time"), tip="T")
-        self.btn_log = toggle("Log", self.toggle_log, tip="L: log scale")
+        self.btn_log = toggle("Log", self.toggle_log, self._log, tip="L: log scale")
         self.btn_axes = toggle("Axes", self.toggle_axes, True, "X: show / hide the axes")
         self.btn_unhit = toggle("Unhit", self.toggle_unhit, True,
                                 "U: show / hide the PMTs without a hit (they stay clickable)")
-        self.btn_cmap = button(f"Cmap: {CMAPS[0][0]}", self.cycle_cmap, "G: next colour map")
+        self.btn_cmap = button(f"Cmap: {CMAPS[self._cmap_i][0]}", self.cycle_cmap, "G: next colour map")
         self.btn_proj = button(f"Proj: {self._projection}", self.cycle_projection,
                                "I: unrolled cylinder / CNN image (needs --mapping)")
         self.btn_proj.setEnabled(len(self.geom.projections) > 1)
@@ -345,7 +354,7 @@ class MainWindow(QMainWindow):
         self._stop_animation()
         self._view = name
         self.btn_view[name].setChecked(True)
-        self._stack.setCurrentWidget({"2d": self._view2d, "3d": self._view3d}.get(name, self._grid))
+        self._stack.setCurrentWidget({"2d": self._view2d, "3d": self._view3d, "rings": self._rings}.get(name, self._grid))
         self._sec_panels.setVisible(name == "panels")
         self._sec_rings.setVisible(name == "rings")
         if name == "panels":
@@ -366,7 +375,7 @@ class MainWindow(QMainWindow):
         vis = layout.visible_keys(keys, self._rings_view, self._rings_hidden)
         cpos = layout.compact(pos, vis)
         self._rings_keys = vis
-        self._grid.set_positions([cpos[k] for k in vis])
+        self._rings_pos = [cpos[k] for k in vis]
         self.btn_rings[self._rings_view].setChecked(True)
         self._custom_box.setVisible(self._rings_view == "custom")
 
@@ -493,10 +502,10 @@ class MainWindow(QMainWindow):
             if not (q == "charge" and self._scale.fixed_max() is not None):
                 levels = shared_levels([displayed(s.charge, s.time, self.geom.tube_ids, q,
                                                   self._log)[:2] for s in subs])
-            for v, s in zip(self._grid.views(), subs):
-                v.draw(self._drawn(s.charge, s.time, q, ev, levels))
-                v.set_title("<br>".join(s.title))
-                v.set_overlay(self._overlay(ev, s.key))
+            self._rings.show_panels(
+                [(pos, "<br>".join(s.title), self._drawn(s.charge, s.time, q, ev, levels),
+                  self._overlay(ev, s.key)) for pos, s in zip(self._rings_pos, subs)],
+                self._selected_row)
         fixed = self._scale.fixed_max()
         self._scale.set_saturated(n_saturated(self._hit_charges(ev), fixed)
                                   if fixed is not None and q == "charge" else None)
@@ -532,7 +541,7 @@ class MainWindow(QMainWindow):
 
     def reset_zoom(self) -> None:
         """Frame the whole detector again in every 2D view."""
-        for v in [self._view2d, *self._grid.views()]:
+        for v in [self._view2d, *self._grid.views(), self._rings]:
             v.fit()
 
     def toggle_log(self) -> None:
@@ -558,14 +567,14 @@ class MainWindow(QMainWindow):
     def toggle_unhit(self) -> None:
         self._unhit = not self._unhit
         self.btn_unhit.setChecked(self._unhit)
-        for v in (self._view2d, self._view3d, self._grid):
+        for v in (self._view2d, self._view3d, self._grid, self._rings):
             v.set_unhit_visible(self._unhit)
 
     def cycle_cmap(self) -> None:
         self._cmap_i = (self._cmap_i + 1) % len(CMAPS)
         label, name = CMAPS[self._cmap_i]
         self.btn_cmap.setText(f"Cmap: {label}")
-        for v in (self._view2d, self._view3d, self._grid):
+        for v in (self._view2d, self._view3d, self._grid, self._rings):
             v.set_colormap(name)
         self._render()
 
@@ -578,12 +587,13 @@ class MainWindow(QMainWindow):
         self.btn_proj.setText(f"Proj: {self._projection}")
         self._view2d.set_geometry(self.geom, self._projection)
         self._grid.set_geometry(self.geom, self._projection)
+        self._rings.set_geometry(self.geom, self._projection)
         self._render()
 
     def toggle_theme(self) -> None:
         self._dark = not self._dark
         set_dark(self._dark)
-        for v in (self._view2d, self._view3d, self._grid):
+        for v in (self._view2d, self._view3d, self._grid, self._rings):
             v.set_theme(self._dark)
         self._hist.set_theme(self._dark)
         self._info.retheme()
@@ -622,15 +632,17 @@ class MainWindow(QMainWindow):
 
     def _clear_pmt(self) -> None:
         self._info.clear_pmt_info()
-        self._view2d.set_selected_pmt(-1)
-        self._grid.set_selected_pmt(-1)
+        self._selected_row = -1
+        for v in (self._view2d, self._grid, self._rings):
+            v.set_selected_pmt(-1)
 
     def _on_pmt_clicked(self, row: int) -> None:
         if row < 0:
             self._clear_pmt()
             return
-        self._view2d.set_selected_pmt(row)
-        self._grid.set_selected_pmt(row)
+        self._selected_row = row
+        for v in (self._view2d, self._grid, self._rings):
+            v.set_selected_pmt(row)
         ev = self.current_event
         extra = [(name, f"{float(m.values[row]):.4g}") for name, m in ev.maps.items()]
         for s in ev.sub_events[1:]:
