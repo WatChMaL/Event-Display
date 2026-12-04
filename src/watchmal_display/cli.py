@@ -1,119 +1,93 @@
 """
-SK event display — SKDETSIM ROOT or GhostHunter HDF5.
+watchmal-display FILE --geometry GEOM.npz [options]
 
-Usage:
-    conda run -n visu python -m event_display FILE [options]
+Opens any supported event file in the viewer:
 
-The input format is auto-detected from the extension (.root → SKDETSIM,
-.h5/.hdf5 → GhostHunter); override with --format.
+  hierarchical HDF5   event_<i>/{tube_ids, pmt_charge, pmt_time, ...}     (SK, HK FD, WCTE)
+  WatChMaL flat HDF5  hit_pmt / event_hits_index + per-event arrays
+  segmented HDF5      event_<i>/ring_<k>/...  (multi-ring; add --truth WCSIM.h5)
+  SKDETSIM ROOT       (needs the root extra)
 
-Options:
-    --format {auto,skdetsim,ghosthunter}
-                          input format  [default: auto]
-    --tree TREE           TTree name (SKDETSIM only)  [default: data]
-    --pmt-source {skam,sktqz}
-                          PMT hit branch set (SKDETSIM only)  [default: skam]
-    --pmt-geo PATH        path to the PMT geometry NPZ  [default: per-format]
-    --event N             initial event to display  [default: 0]
-    --tube-id-base {auto,0,1}
-                          tube_id base of the HDF5 (GhostHunter only)  [default: auto]
-    --keep-multihit       do not reduce a multi-hit buffer to each PMT's earliest hit
-
-`auto` resolves the base from the tube_id_base attribute, then the legacy format attribute, then
-a scan of the data -- and fails with an explicit message when the scan cannot decide, rather
-than assuming 1-based as this display used to.
+The tube_id base is resolved from --tube-id-base, then the tube_id_base attribute, then the
+legacy format attribute, then the format's convention, then a scan of the data, and fails with
+an explicit message when none decides: it is never assumed.
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
-from PyQt6.QtWidgets import QApplication
-
-from .geometry import SKGeometry
-from .main_window import MainWindow
-from .reader import SKDETSIMReader
-from .reader_hdf5 import GhostHunterReader
-from .theme import _DARK, install_theming, make_qss
-
-# Per-format default geometry. SKDETSIM mirrors the historical repo-relative path;
-# GhostHunter defaults to the SK PMT dump in the sibling geom/ directory.
-_DEFAULT_GEO_SKDETSIM = Path(__file__).parent.parent / "geom" / "pmt_geom.npz"
-_DEFAULT_GEO_GHOSTHUNTER = (
-    Path(__file__).parents[2] / "geom" / "sk_pmt_geom_dump_from_neut.npz"
-)
-
-_HDF5_EXTS = {".h5", ".hdf5", ".hdf"}
+from .geometry import Geometry
+from .io import FORMATS, open_file
+from .layout import VIEWS as RINGS_VIEWS
 
 
-def _detect_format(file_path: str) -> str:
-    return "ghosthunter" if Path(file_path).suffix.lower() in _HDF5_EXTS else "skdetsim"
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="watchmal-display", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("file", help="event file (.h5 / .hdf5 / .root)")
+    p.add_argument("-g", "--geometry", required=True, help="geometry NPZ (tube_id/tube_no, position, ...)")
+    p.add_argument("--mapping", help="CNN mapping NPZ (pmt_image_positions): adds the CNN-image projection")
+    p.add_argument("--format", default="auto", choices=("auto", *FORMATS))
+    p.add_argument("-e", "--event", type=int, default=0, help="first event shown")
+    p.add_argument("--tube-id-base", choices=("auto", "0", "1"), default="auto")
+    p.add_argument("--view", choices=("2d", "3d", "panels", "rings"), default=None,
+                   help="first view (default: rings for multi-ring files, else 2d)")
+    p.add_argument("--rings-view", choices=RINGS_VIEWS, default="all")
+    p.add_argument("--projection", choices=("unrolled", "cnn"), default=None,
+                   help="2D projection (default: cnn when --mapping is given)")
+    p.add_argument("--light", action="store_true", help="start in the light theme")
+    g = p.add_argument_group("hierarchical / flat")
+    g.add_argument("--keep-multihit", action="store_true",
+                   help="hierarchical: do not reduce a multi-hit buffer to each PMT's earliest hit")
+    g.add_argument("--idxs", help="flat: NPZ of index sets (train/val/test split)")
+    g.add_argument("--idxs-set", help="flat: name of the index set, e.g. test_idxs")
+    g.add_argument("--zenith-axis", type=int, choices=(0, 1, 2), default=None,
+                   help="flat: axis the `angles` zenith is measured from (default: file attribute, else 2)")
+    g = p.add_argument_group("segmented")
+    g.add_argument("--truth", help="WCSim HDF5 the events come from (attribute src_file)")
+    g = p.add_argument_group("skdetsim")
+    g.add_argument("--tree", default="data")
+    g.add_argument("--pmt-source", choices=("skam", "sktqz"), default="skam")
+    return p
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        prog="python -m event_display",
-        description="SK event display (SKDETSIM ROOT or GhostHunter HDF5)",
-    )
-    parser.add_argument("file", help="Path to the SKDETSIM ROOT or GhostHunter HDF5 file")
-    parser.add_argument("--format", default="auto",
-                        choices=["auto", "skdetsim", "ghosthunter"],
-                        help="Input format  [default: auto-detect from extension]")
-    parser.add_argument("--tree",       default="data",
-                        help="TTree name, SKDETSIM only  [default: data]")
-    parser.add_argument("--pmt-source", default="skam",
-                        choices=["skam", "sktqz"],
-                        help="PMT branch set, SKDETSIM only  [default: skam]")
-    parser.add_argument("--pmt-geo",    default=None,
-                        help="PMT geometry NPZ path  [default: per-format]")
-    parser.add_argument("--event",      type=int, default=0,
-                        help="Initial event index  [default: 0]")
-    parser.add_argument("--tube-id-base", default="auto", choices=["auto", "0", "1"],
-                        help="tube_id base of the HDF5, GhostHunter only  [default: auto]")
-    parser.add_argument("--keep-multihit", action="store_true",
-                        help="Keep the dense-array behaviour instead of reducing a multi-hit "
-                             "buffer to each PMT's earliest hit")
-    args = parser.parse_args()
+def reader_kwargs(args, fmt: str) -> dict:
+    base = None if args.tube_id_base == "auto" else int(args.tube_id_base)
+    if fmt == "hierarchical":
+        return dict(tube_id_base=base, reduce_multihit=not args.keep_multihit)
+    if fmt == "flat":
+        return dict(tube_id_base=base, idxs_path=args.idxs, idxs_set=args.idxs_set,
+                    zenith_axis=args.zenith_axis)
+    if fmt == "segmented":
+        return dict(tube_id_base=base, truth_path=args.truth)
+    return dict(tree=args.tree, pmt_source=args.pmt_source)
 
-    fmt = _detect_format(args.file) if args.format == "auto" else args.format
 
-    if args.pmt_geo:
-        geo_path = Path(args.pmt_geo)
-    elif fmt == "ghosthunter":
-        geo_path = _DEFAULT_GEO_GHOSTHUNTER
-    else:
-        geo_path = _DEFAULT_GEO_SKDETSIM
-    if not geo_path.exists():
-        sys.exit(f"Geometry file not found: {geo_path}\nPass --pmt-geo PATH")
+def main(argv=None) -> None:
+    args = build_parser().parse_args(argv)
+    from .io import detect_format
+    fmt = detect_format(args.file) if args.format == "auto" else args.format
+    geom = Geometry.load(args.geometry, mapping=args.mapping)
+    try:
+        reader = open_file(args.file, geom, fmt, **reader_kwargs(args, fmt))
+    except (ValueError, KeyError) as exc:
+        sys.exit(f"Cannot open {args.file}:\n  {exc}")
 
-    print(f"Loading geometry from {geo_path} …")
-    geom = SKGeometry.load(geo_path)
+    from PyQt6.QtWidgets import QApplication
 
-    if fmt == "ghosthunter":
-        print(f"Opening {args.file}  format=ghosthunter …")
-        base = None if args.tube_id_base == "auto" else int(args.tube_id_base)
-        try:
-            reader = GhostHunterReader(args.file, geom, tube_id_base=base,
-                                       reduce_multihit=not args.keep_multihit)
-        except ValueError as exc:
-            sys.exit(f"Cannot open {args.file}:\n  {exc}")
-    else:
-        print(f"Opening {args.file}  tree={args.tree}  pmt-source={args.pmt_source} …")
-        reader = SKDETSIMReader(args.file, args.tree, geom, pmt_source=args.pmt_source)
-    print(f"  {reader.n_events} events")
+    from .qt.main_window import MainWindow
+    from .qt.theme import set_dark
 
-    app = QApplication.instance() or QApplication(sys.argv)
-    app.setStyleSheet(make_qss(_DARK))
-    install_theming()   # inline style sheets / HTML follow the light / dark toggle
-
-    win = MainWindow(reader)
-    win.resize(1400, 820)
+    app = QApplication.instance() or QApplication(sys.argv[:1])
+    set_dark(not args.light)
+    win = MainWindow(reader, view=args.view, rings_view=args.rings_view,
+                     projection=args.projection, dark=not args.light)
+    win.resize(1500, 880)
     if args.event:
-        win.load_event(min(args.event, reader.n_events - 1))
+        win.load_event(args.event)
     win.show()
-
     ret = app.exec()
     reader.close()
     sys.exit(ret)

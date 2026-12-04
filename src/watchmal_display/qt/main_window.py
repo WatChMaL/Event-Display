@@ -1,35 +1,25 @@
 """
-Main application window.
+Main window.
 
-Layout:
-  ┌─────────────────────────────────────────────────────────────────┐
-  │ NavBar:  [← Prev]  Event 3 / 47  [Next →]   Event#: [___] [Go] │
-  ├────────────────────────────────────┬────────────────────────────┤
-  │                                    │                            │
-  │   EventDisplayWidget               │   ScalePanel (charge max)  │
-  │   (2D unfolded cylinder)           │   InfoPanel                │
-  │                                    │   (event / PMT info)       │
-  │   (or 3D, or side-by-side panels)  │   right-hand menu (H):     │
-  │                                    │   Display / Tools / Panels │
-  │                                    │   / Échelle charge / info  │
-  ├────────────────────────────────────┴────────────────────────────┤
-  │ StatusBar                                                        │
-  └─────────────────────────────────────────────────────────────────┘
+  ┌──────────────────────────────────────────────────────────────────────┐
+  │ ← Prev   Event 3 / 47   Next →   | Event # [__] Go           Menu ▸ │
+  ├─────────────────────────────────────────────┬────────────────────────┤
+  │  view: 2D | 3D | Panels | Rings             │  Display / View / Tools│
+  │                                             │  Panels or Ring panels │
+  │                                             │  Charge scale          │
+  │                                             │  Event / Particles /   │
+  │                                             │  Rings / PMT           │
+  ├─────────────────────────────────────────────┴────────────────────────┤
+  │ status                                                               │
+  └──────────────────────────────────────────────────────────────────────┘
 
-Keyboard shortcuts:
-  ← / → / P / N   navigate events
-  C / T            charge / time mode
-  1 … 4            VaT CLS attention of layer 1 … 4 (files with vat_<task>_attn)
-  5 … 8            fiTQun maps: predicted charge, -lnL, -lnL(mu) - (-lnL(e)), Fisher (files with fq_*)
-  A                cycle the VaT network shown (p → dir → vtx)
-  L                toggle log scale
-  F                toggle fixed charge scale
-  V                toggle vertex overlay
-  M                side-by-side panels (charge / time / attention of any layer)
-  H                hide / show the right-hand menu
-  X                hide / show the axes (z, unwrapped φ·R)
-  Space            toggle animation
-  Esc              clear PMT selection
+Views: ``2d`` (unrolled cylinder or CNN image), ``3d``, ``panels`` (1-6 panels, one content
+each) and ``rings`` (one panel per sub-event of a multi-ring event, shared colour scale).
+
+Keys: ←/→ P/N events · C/T charge/time · L log · F fixed charge scale · V overlay ·
+W 3D · M panels · R rings · 1-4 rings view all/true/reco/custom · I projection ·
+X axes · U unhit · G colour map · D dark/light · H menu · Space animation · Esc clear PMT.
+Double-click a ring panel: show it alone / back.
 """
 
 from __future__ import annotations
@@ -39,83 +29,87 @@ from typing import Optional
 import numpy as np
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
-from PyQt6.QtWidgets import (
-    QApplication, QDockWidget, QHBoxLayout, QLabel, QMainWindow,
-    QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget,
-    QStatusBar, QVBoxLayout, QWidget,
-)
+from PyQt6.QtWidgets import (QButtonGroup, QComboBox, QDockWidget, QGridLayout, QHBoxLayout,
+                             QLabel, QMainWindow, QPushButton, QScrollArea, QSpinBox, QSplitter,
+                             QStackedWidget, QStatusBar, QVBoxLayout, QWidget)
 
-from .display import EventDisplayWidget
-from .side_panel import Collapsible, button_grid
-from .multi_panel import MultiPanelWidget
-from .display_3d import EventDisplay3DWidget
+from .. import layout
+from ..event import Event
+from ..overlay import Overlay, overlay_from_meta, Arrow, ARROW_LENGTH
+from ..scale import displayed, n_saturated, prepare, shared_levels, suggested_max
 from .histograms import HistogramPanel
 from .info_panel import InfoPanel
-from .reader import SKDETSIMReader
-from .scale import n_saturated, suggested_max
+from .multi_panel import PanelGrid
 from .scale_panel import ScalePanel
-from .theme import C_CHARGE, C_EVENT, C_INFO, C_TIME, CMAPS, set_dark
+from .side_panel import Collapsible, button, button_grid, toggle
+from .theme import CMAPS, set_dark
+from .view2d import View2D
+from .view3d import View3D
+
+VIEWS = ("2d", "3d", "panels", "rings")
+MAX_PANELS = 6
+_CACHE_SIZE = 32
 
 
 class MainWindow(QMainWindow):
 
-    def __init__(self, reader: SKDETSIMReader) -> None:
+    def __init__(self, reader, view: str | None = None, rings_view: str = "all",
+                 projection: str | None = None, dark: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle(f"SK Event Display — {reader.path.name}")
+        self.reader = reader
+        self.geom = reader.geometry
+        self.setWindowTitle(f"WatChMaL event display — {reader.path.name}")
+        self._cache: dict[int, Event] = {}
+        self._current = 0
+        self._quantity = "charge"
+        self._log = False
+        self._overlay_on = True
+        self._axes = True
+        self._unhit = True
+        self._dark = dark
+        self._cmap_i = 0
+        self._projection = projection or ("cnn" if "cnn" in self.geom.projections else "unrolled")
+        self._panel_keys = ["charge", "time"]
+        self._active = 1
+        self._rings_view = rings_view
+        self._rings_hidden: set = set()
+        self._rings_prev_view = rings_view
+        self._rings_keys: list[tuple] = []
 
-        self._reader       = reader
-        self._geom         = reader._geom
-        self._current      = 0
-        self._color_mode   = "charge"
-        self._cache: dict  = {}
-        self._dark         = True
-        self._log_on       = False
-        self._show_vertex  = True
-        # VaT CLS attention (GhostHunter files carrying vat_<task>_attn); empty otherwise
-        self._attn_tasks   = list(getattr(reader, "attn_tasks", []) or [])
-        self._attn_layers  = int(getattr(reader, "attn_n_layers", 0) or 0)
-        self._attn_task    = self._attn_tasks[0] if self._attn_tasks else None
-        # fiTQun per-PMT maps (fq_pmtdump): every PMT fiTQun considers, hit or not
-        self._fq           = bool(getattr(reader, "fq_available", False))
-
-        # Animation
         self._timer = QTimer(self)
-        self._timer.setInterval(40)   # 25 fps
+        self._timer.setInterval(40)
         self._timer.timeout.connect(self._anim_step)
-        self._anim_frame        = 0
-        self._anim_total_frames = 200
-        self._anim_frame_times: Optional[np.ndarray] = None
-        self._anim_charge: Optional[np.ndarray] = None
-        self._anim_time:   Optional[np.ndarray] = None
-        self._anim_vmin    = 0.0
-        self._anim_vmax    = 1.0
-        self._anim_mode    = "charge"
+        self._anim: Optional[dict] = None
 
-        self._display    = EventDisplayWidget()
-        self._display_3d = EventDisplay3DWidget()
-        self._view_3d    = False
-        self._view_multi = False
-        self._multi      = MultiPanelWidget(self._attn_tasks, self._attn_layers, fq=self._fq)
-        self._multi.pmtClicked.connect(self._on_pmt_clicked)
-        self._multi.activeChanged.connect(self._on_multi_active)
-        self._info       = InfoPanel()
-        self._scale      = ScalePanel(show_title=False)
+        self._view2d = View2D()
+        self._view3d = View3D()
+        self._grid = PanelGrid()
+        for w in (self._view2d, self._grid):
+            w.pmtClicked.connect(self._on_pmt_clicked)
+        self._grid.panelClicked.connect(self._on_panel_clicked)
+        self._grid.panelDoubleClicked.connect(self._on_panel_double_clicked)
+        self._info = InfoPanel()
+        self._scale = ScalePanel()
         self._scale.changed.connect(self._on_scale_changed)
-        self._display.pmtClicked.connect(self._on_pmt_clicked)
+        self._hist = HistogramPanel()
 
-        # Histograms (detachable bottom dock, hidden by default)
-        self._hist        = HistogramPanel()
-        self._show_q_hist = False
-        self._show_t_hist = False
-        self._q_log       = False
+        first = self._load(0)
+        self._has_rings = bool(first.sub_events)
+        self._map_names = list(first.maps)
+        self._view = view or ("rings" if self._has_rings else "2d")
+        if self._view == "rings" and not self._has_rings:
+            print("[viewer] no sub-events in this file: 'rings' view unavailable, using 2d")
+            self._view = "2d"
 
         self._build_ui()
         self._shortcuts()
-
-        self._display.set_geometry(self._geom)
-        self._display_3d.set_geometry(self._geom)
-        self._multi.set_geometry(self._geom)
+        for v in (self._view2d, self._view3d, self._grid):
+            v.set_theme(self._dark)
+        self._view2d.set_geometry(self.geom, self._projection)
+        self._view3d.set_geometry(self.geom)
+        self._grid.set_geometry(self.geom, self._projection)
         self._hist.set_theme(self._dark)
+        self._set_view(self._view)
         self.load_event(0)
 
     # ── UI ────────────────────────────────────────────────────────────────────
@@ -126,742 +120,569 @@ class MainWindow(QMainWindow):
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
         root.addWidget(self._build_navbar())
 
         self._stack = QStackedWidget()
-        self._stack.addWidget(self._display)     # index 0 = 2D
-        self._stack.addWidget(self._display_3d)  # index 1 = 3D
-        self._stack.addWidget(self._multi)       # index 2 = side-by-side 2D panels
+        for w in (self._view2d, self._view3d, self._grid):
+            self._stack.addWidget(w)
 
-        splitter = QSplitter(Qt.Orientation.Horizontal)
-        splitter.setHandleWidth(3)
-        splitter.addWidget(self._stack)
-        self._build_togglebar()            # creates the option buttons (no bottom bar any more)
+        p = self
+        self.btn_charge = toggle("Charge", lambda: p.set_quantity("charge"), True, "C")
+        self.btn_time = toggle("Time", lambda: p.set_quantity("time"), tip="T")
+        self.btn_log = toggle("Log", self.toggle_log, tip="L: log scale")
+        self.btn_axes = toggle("Axes", self.toggle_axes, True, "X: show / hide the axes")
+        self.btn_unhit = toggle("Unhit", self.toggle_unhit, True,
+                                "U: show / hide the PMTs without a hit (they stay clickable)")
+        self.btn_cmap = button(f"Cmap: {CMAPS[0][0]}", self.cycle_cmap, "G: next colour map")
+        self.btn_proj = button(f"Proj: {self._projection}", self.cycle_projection,
+                               "I: unrolled cylinder / CNN image (needs --mapping)")
+        self.btn_proj.setEnabled(len(self.geom.projections) > 1)
+        display = [self.btn_charge, self.btn_time, self.btn_log, self.btn_axes, self.btn_unhit,
+                   self.btn_cmap, self.btn_proj]
+        self.map_combo = None
+        if self._map_names:
+            self.map_combo = QComboBox()
+            self.map_combo.addItem("Map…", None)
+            for n in self._map_names:
+                self.map_combo.addItem(n, f"map:{n}")
+            self.map_combo.activated.connect(
+                lambda i: self.map_combo.itemData(i) and self.set_quantity(self.map_combo.itemData(i)))
+            display.append(self.map_combo)
+
+        self._view_group = QButtonGroup(self)
+        self.btn_view = {}
+        for name, label, key in (("2d", "2D", ""), ("3d", "3D", "W"), ("panels", "Panels", "M"),
+                                 ("rings", "Rings", "R")):
+            b = toggle(label, lambda n=name: self._set_view(n), tip=key)
+            self._view_group.addButton(b)
+            self.btn_view[name] = b
+        self.btn_view["rings"].setEnabled(self._has_rings)
+
+        self.btn_run = toggle("▶ Run", self.toggle_run, tip="Space: animate the hits in time order")
+        self.btn_overlay = toggle("Overlay", self.toggle_overlay, True,
+                                  "V: vertex, directions, primaries")
+        self.btn_qhist = toggle("Q hist", lambda: self._toggle_hist("charge"))
+        self.btn_thist = toggle("T hist", lambda: self._toggle_hist("time"))
+        self.btn_qlog = toggle("Q log-y", self._toggle_qlog)
+        self.btn_theme = button("Light mode", self.toggle_theme, "D")
+        tools = [self.btn_run, self.btn_overlay, self.btn_qhist, self.btn_thist, self.btn_qlog,
+                 self.btn_theme]
+        sources = getattr(self.reader, "pmt_sources", [])
+        if len(sources) > 1:
+            self.btn_source = button(f"PMT: {self.reader.pmt_source}", self._toggle_pmt_source)
+            tools.append(self.btn_source)
+
+        # Panels section (free panels)
+        self._panels_box = QWidget()
+        pv = QVBoxLayout(self._panels_box)
+        pv.setContentsMargins(6, 4, 6, 6)
+        bar = QHBoxLayout()
+        self.btn_add = button("+ panel", self._add_panel)
+        self.btn_del = button("− panel", self._remove_panel)
+        bar.addWidget(self.btn_add)
+        bar.addWidget(self.btn_del)
+        bar.addStretch()
+        pv.addLayout(bar)
+        self._combo_lay = QVBoxLayout()
+        pv.addLayout(self._combo_lay)
+        self._combos: list[QComboBox] = []
+
+        # Ring panels section
+        self._rings_box = QWidget()
+        rv = QVBoxLayout(self._rings_box)
+        rv.setContentsMargins(6, 4, 6, 6)
+        self._rings_group = QButtonGroup(self)
+        self.btn_rings = {}
+        row = QHBoxLayout()
+        for k, v in enumerate(layout.VIEWS):
+            b = toggle(f"{v.capitalize()} {k + 1}", lambda v=v: self.set_rings_view(v))
+            self._rings_group.addButton(b)
+            self.btn_rings[v] = b
+            row.addWidget(b)
+        rv.addLayout(row)
+        self._custom_box = QWidget()
+        self._custom_lay = QGridLayout(self._custom_box)      # wraps: 3 toggles per row
+        self._custom_lay.setHorizontalSpacing(4)
+        self._custom_lay.setVerticalSpacing(4)
+        self._custom_lay.setContentsMargins(0, 0, 0, 0)
+        rv.addWidget(self._custom_box)
+        hint = QLabel("double-click a panel: alone / back")
+        hint.setObjectName("muted")
+        rv.addWidget(hint)
+
         inner = QWidget()
-        column = QVBoxLayout(inner)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(0)
-        self._sec_display = Collapsible("Display", button_grid(self._display_btns, 3))
-        self._sec_tools   = Collapsible("Tools", button_grid(self._tool_btns, 3))
-        self._sec_panels  = Collapsible("Panels (Multi)", self._multi.controls())
-        self._sec_panels.setVisible(False)
-        self._sec_scale   = Collapsible("Échelle charge", self._scale)
-        for sec in (self._sec_display, self._sec_tools, self._sec_panels, self._sec_scale):
-            column.addWidget(sec)
-        column.addWidget(self._info, 1)
+        col = QVBoxLayout(inner)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        self._sec_panels = Collapsible("Panels", self._panels_box)
+        self._sec_rings = Collapsible("Ring panels", self._rings_box)
+        for sec in (Collapsible("Display", button_grid(display, 3)),
+                    Collapsible("View", button_grid(list(self.btn_view.values()), 4)),
+                    Collapsible("Tools", button_grid(tools, 3)),
+                    self._sec_panels, self._sec_rings, Collapsible("Charge scale", self._scale)):
+            col.addWidget(sec)
+        col.addWidget(self._info, 1)
         self._right = QScrollArea()
         self._right.setWidgetResizable(True)
-        self._right.setFrameShape(QScrollArea.Shape.NoFrame)
         self._right.setWidget(inner)
-        self._right.setMinimumWidth(320)
+        self._right.setMinimumWidth(340)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(self._stack)
         splitter.addWidget(self._right)
         splitter.setSizes([1100, 380])
         root.addWidget(splitter, 1)
-
         self._status = QStatusBar()
         self.setStatusBar(self._status)
 
-        # Detachable histogram dock (hidden until toggled on). Movable + floatable
-        # so it can pop out to its own window; no close button → toggles own its
-        # visibility (avoids button/dock desync).
-        self._hist_dock = QDockWidget("Charge / Time histograms", self)
-        self._hist_dock.setObjectName("hist_dock")
-        self._hist_dock.setFeatures(
-            QDockWidget.DockWidgetFeature.DockWidgetMovable
-            | QDockWidget.DockWidgetFeature.DockWidgetFloatable
-        )
-        self._hist_dock.setAllowedAreas(
-            Qt.DockWidgetArea.BottomDockWidgetArea | Qt.DockWidgetArea.TopDockWidgetArea
-        )
+        self._hist_dock = QDockWidget("Charge / time histograms", self)
+        self._hist_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                                    | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
         self._hist_dock.setWidget(self._hist)
         self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self._hist_dock)
         self._hist_dock.hide()
+        for k in self._panel_keys:
+            self._add_combo(k)
 
     def _build_navbar(self) -> QWidget:
         bar = QWidget()
-        bar.setStyleSheet("background:#13161d; border-bottom:1px solid #252a36;")
+        bar.setObjectName("navBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(8, 6, 8, 6)
-        lay.setSpacing(6)
-
-        self._btn_prev = QPushButton("← Prev")
-        self._btn_next = QPushButton("Next →")
-        for b in (self._btn_prev, self._btn_next):
-            b.setFixedHeight(28)
-
-        self._nav_lbl = QLabel(self._nav_text())
-        self._nav_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._nav_lbl.setStyleSheet(
-            f"color:{C_EVENT}; font-weight:bold; min-width:140px;")
-
-        lbl_ev = QLabel("Event #:")
-        lbl_ev.setStyleSheet("color:#6b7280;")
-        self._spin = QSpinBox()
-        self._spin.setRange(0, max(0, self._reader.n_events - 1))
-        self._spin.setValue(0)
-        self._spin.setFixedWidth(70)
-        self._btn_go = QPushButton("Go")
-        self._btn_go.setFixedHeight(28)
-
-        self._btn_prev.clicked.connect(self._prev)
-        self._btn_next.clicked.connect(self._next)
-        self._btn_go.clicked.connect(lambda: self.load_event(self._spin.value()))
-
-        lay.addWidget(self._btn_prev)
-        lay.addWidget(self._nav_lbl)
-        lay.addWidget(self._btn_next)
-        lay.addWidget(QLabel("|"))
-        lay.addWidget(lbl_ev)
-        lay.addWidget(self._spin)
-        lay.addWidget(self._btn_go)
+        self.btn_prev = button("← Prev", self.prev_event)
+        self.btn_next = button("Next →", self.next_event)
+        self._nav = QLabel()
+        self._nav.setObjectName("eventLabel")
+        self._nav.setMinimumWidth(160)
+        self._nav.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.spin = QSpinBox()
+        self.spin.setRange(0, max(0, self.reader.n_events - 1))
+        self.spin.setFixedWidth(80)
+        go = button("Go", lambda: self.load_event(self.spin.value()))
+        lbl = QLabel("Event #")
+        lbl.setObjectName("muted")
+        for w in (self.btn_prev, self._nav, self.btn_next, lbl, self.spin, go):
+            lay.addWidget(w)
         lay.addStretch()
-        self._btn_menu = QPushButton("Menu  ▸")
-        self._btn_menu.setToolTip("Hide / show the right-hand menu (H)")
-        self._btn_menu.clicked.connect(self._toggle_menu)
-        lay.addWidget(self._btn_menu)
-        return bar
-
-    def _build_togglebar(self) -> QWidget:
-        bar = QWidget()
-        bar.setStyleSheet("background:#13161d; border-top:1px solid #252a36;")
-        lay = QHBoxLayout(bar)
-        lay.setContentsMargins(8, 5, 8, 5)
-        lay.setSpacing(6)
-
-        self._btn_charge  = QPushButton("Charge  ✓")
-        self._btn_charge.setStyleSheet(f"color:{C_CHARGE};")
-        self._btn_time    = QPushButton("Time  ✗")
-        self._btn_time.setStyleSheet("color:#6b7280;")
-        self._btn_log     = QPushButton("Log  ✗")
-        self._btn_log.setStyleSheet("color:#6b7280;")
-        self._btn_attn = [QPushButton(f"Attn L{l + 1}  ✗") for l in range(self._attn_layers)]
-        for l, b in enumerate(self._btn_attn):
-            b.setStyleSheet("color:#6b7280;")
-            b.setToolTip(f"CLS attention of transformer block {l + 1}, head average, "
-                         "relative to uniform (1 = 1/n_hits)")
-            b.clicked.connect(lambda _=False, l=l: self._set_mode(f"attn{l + 1}"))
-        self._btn_net = QPushButton(f"Net: {self._attn_task}") if self._attn_tasks else None
-        if self._btn_net is not None:
-            self._btn_net.setStyleSheet(f"color:{C_INFO};")
-            self._btn_net.setToolTip("VaT network whose attention is shown, and parameter of the "
-                                     "fiTQun Fisher map: " + ", ".join(self._attn_tasks))
-            self._btn_net.clicked.connect(self._cycle_net)
-        fq_specs = [
-            ("fqmu",   "fq μ pred", "fiTQun predicted charge of every PMT (true-particle hypothesis)"),
-            ("fqnll",  "fq −lnL",   "−ln L of every PMT for the true-particle hypothesis "
-                                    "(charge or no-hit + time terms; the sum is the fit's −ln L)"),
-            ("fqdnll", "fq Δ μ−e",  "−ln L(μ) − (−ln L(e)) per PMT: > 0 favours e; sums to the e/μ PID"),
-            ("fqfish", "fq Fisher", "Fisher information of every PMT on the Net parameter (p, dir, vtx), "
-                                    "(∂ℓ/∂θ)² at the best fit, divided by its mean"),
-        ]
-        self._btn_fq: dict[str, QPushButton] = {}
-        if self._fq:
-            for mode, label, tip in fq_specs:
-                b = QPushButton(f"{label}  ✗")
-                b.setStyleSheet("color:#6b7280;")
-                b.setToolTip(tip)
-                b._label = label
-                b.clicked.connect(lambda _=False, m=mode: self._set_mode(m))
-                self._btn_fq[mode] = b
-        self._btn_run     = QPushButton("▶  Run event")
-        self._btn_run.setStyleSheet("color:#6b7280;")
-        self._btn_vertex  = QPushButton("Vertex  ✓")
-        self._btn_vertex.setStyleSheet(f"color:{C_EVENT};")
-        self._btn_view    = QPushButton("3D view")
-        self._btn_view.setStyleSheet("color:#6b7280;")
-        self._btn_multi   = QPushButton("Multi  ✗")
-        self._btn_multi.setStyleSheet("color:#6b7280;")
-        self._btn_multi.setToolTip("Side-by-side 2D panels of the same event, one content per "
-                                   "panel (default: charge | attention L1 | attention L4)")
-        self._btn_multi.clicked.connect(self._toggle_multi)
-        src = self._reader._pmt_source
-        self._btn_source  = QPushButton(f"PMT: {src}")
-        self._btn_source.setStyleSheet(f"color:{C_INFO};")
-        self._btn_qhist   = QPushButton("Q hist  ✗")
-        self._btn_qhist.setStyleSheet("color:#6b7280;")
-        self._btn_thist   = QPushButton("T hist  ✗")
-        self._btn_thist.setStyleSheet("color:#6b7280;")
-        self._btn_qlog    = QPushButton("Q log-y  ✗")
-        self._btn_qlog.setStyleSheet("color:#6b7280;")
-        self._btn_theme   = QPushButton("☀  Light mode")
-        self._btn_theme.setStyleSheet("color:#facc15;")
-
-        self._btn_charge.clicked.connect(lambda: self._set_mode("charge"))
-        self._btn_time.clicked.connect(lambda: self._set_mode("time"))
-        self._btn_log.clicked.connect(self._toggle_log)
-        self._btn_run.clicked.connect(self._toggle_run)
-        self._btn_vertex.clicked.connect(self._toggle_vertex)
-        self._btn_view.clicked.connect(self._toggle_view)
-        self._btn_source.clicked.connect(self._toggle_pmt_source)
-        self._btn_qhist.clicked.connect(self._toggle_q_hist)
-        self._btn_thist.clicked.connect(self._toggle_t_hist)
-        self._btn_qlog.clicked.connect(self._toggle_q_log)
-        self._btn_theme.clicked.connect(self._toggle_theme)
-
-        self._btn_axes = QPushButton("Axes  ✓")
-        self._btn_axes.setStyleSheet(f"color:{C_INFO};")
-        self._btn_axes.setToolTip("Show / hide the z and unwrapped φ·R axes (X)")
-        self._btn_axes.clicked.connect(self._toggle_axes)
-        self._btn_unhit = QPushButton("Unhit  ✓")
-        self._btn_unhit.setStyleSheet(f"color:{C_INFO};")
-        self._btn_unhit.setToolTip("Show / hide the PMTs without a hit (U); "
-                                   "fiTQun maps are unaffected")
-        self._btn_unhit.clicked.connect(self._toggle_unhit)
-        self._cmap_i = 0
-        self._btn_cmap = QPushButton(f"Cmap: {CMAPS[0][0]}")
-        self._btn_cmap.setStyleSheet(f"color:{C_INFO};")
-        self._btn_cmap.setToolTip("Colour map, cycles " + " → ".join(l for l, _ in CMAPS)
-                                  + " (G); the fiTQun Δ μ−e map keeps its diverging map")
-        self._btn_cmap.clicked.connect(self._cycle_cmap)
-        # The options live in the right-hand menu, in two sections: what is drawn ...
-        self._display_btns = [self._btn_charge, self._btn_time, self._btn_log,
-                              *self._btn_attn,
-                              *([self._btn_net] if self._btn_net is not None else []),
-                              *self._btn_fq.values(),
-                              self._btn_axes, self._btn_unhit, self._btn_cmap]
-        # ... and the tools around it (Run event … Q log-y), plus the theme
-        self._tool_btns = [self._btn_run, self._btn_vertex, self._btn_view, self._btn_multi,
-                           self._btn_source, self._btn_qhist, self._btn_thist, self._btn_qlog,
-                           self._btn_theme]
+        self.btn_menu = button("Menu ▸", self.toggle_menu, "H")
+        lay.addWidget(self.btn_menu)
         return bar
 
     def _shortcuts(self) -> None:
-        pairs = [
-            (Qt.Key.Key_Left,  self._prev),
-            (Qt.Key.Key_Right, self._next),
-            (Qt.Key.Key_Escape, self._info.clear_pmt_info),
-            (Qt.Key.Key_Space, self._toggle_run),
-        ]
-        for key, fn in pairs:
+        keys = [(Qt.Key.Key_Left, self.prev_event), (Qt.Key.Key_Right, self.next_event),
+                (Qt.Key.Key_Escape, self._clear_pmt), (Qt.Key.Key_Space, self.toggle_run)]
+        for key, fn in keys:
             QShortcut(QKeySequence(key), self).activated.connect(fn)
-        for ch, fn in [
-            ("P", self._prev),
-            ("N", self._next),
-            ("C", lambda: self._set_mode("charge")),
-            ("T", lambda: self._set_mode("time")),
-            ("L", self._toggle_log),
-            ("V", self._toggle_vertex),
-            ("M", self._toggle_multi),
-            ("H", self._toggle_menu),
-            ("X", self._toggle_axes),
-            ("U", self._toggle_unhit),
-            ("G", self._cycle_cmap),
-            ("F", self._scale.toggle),
-            *[(str(l + 1), (lambda l=l: self._set_mode(f"attn{l + 1}")))
-              for l in range(self._attn_layers)],
-            *([("A", self._cycle_net)] if self._attn_tasks else []),
-            *[(str(5 + k), (lambda m=m: self._set_mode(m))) for k, m in enumerate(self._btn_fq)],
-        ]:
+        for ch, fn in [("P", self.prev_event), ("N", self.next_event),
+                       ("C", lambda: self.set_quantity("charge")),
+                       ("T", lambda: self.set_quantity("time")), ("L", self.toggle_log),
+                       ("F", self._scale.toggle), ("V", self.toggle_overlay),
+                       ("W", lambda: self._set_view("2d" if self._view == "3d" else "3d")),
+                       ("M", lambda: self._set_view("2d" if self._view == "panels" else "panels")),
+                       ("R", lambda: self._set_view("2d" if self._view == "rings" else "rings")),
+                       ("I", self.cycle_projection), ("X", self.toggle_axes),
+                       ("U", self.toggle_unhit), ("G", self.cycle_cmap), ("D", self.toggle_theme),
+                       ("H", self.toggle_menu), ("Z", self.reset_zoom),
+                       *[(str(k + 1), (lambda v=v: self.set_rings_view(v)))
+                         for k, v in enumerate(layout.VIEWS)]]:
             QShortcut(QKeySequence(ch), self).activated.connect(fn)
 
-    # ── navigation ────────────────────────────────────────────────────────────
+    # ── events ────────────────────────────────────────────────────────────────
 
-    def _prev(self) -> None:
+    def _load(self, idx: int) -> Event:
+        if idx not in self._cache:
+            if len(self._cache) >= _CACHE_SIZE:
+                self._cache.pop(next(iter(self._cache)))
+            self._cache[idx] = self.reader.load_event(idx)
+        return self._cache[idx]
+
+    @property
+    def current_event(self) -> Event:
+        return self._load(self._current)
+
+    def load_event(self, idx: int) -> None:
         self._stop_animation()
+        idx = int(np.clip(idx, 0, self.reader.n_events - 1))
+        ev = self._load(idx)
+        self._current = idx
+        self.spin.blockSignals(True)
+        self.spin.setValue(idx)
+        self.spin.blockSignals(False)
+        self._nav.setText(f"Event  {idx}  /  {self.reader.n_events - 1}")
+        self.btn_prev.setEnabled(idx > 0)
+        self.btn_next.setEnabled(idx < self.reader.n_events - 1)
+        self._info.set_event(idx, ev.meta, self.geom.n_pmts)
+        self._clear_pmt()
+        self._scale.set_event_max(suggested_max(self._hit_charges(ev)))
+        if self._quantity.startswith("map:") and self._quantity[4:] not in ev.maps:
+            self._quantity = "charge"
+        if self._view == "rings":
+            self._rebuild_custom_bar()
+            self._layout_rings()
+        self._render()
+        self._update_hist()
+        self._update_status()
+
+    def prev_event(self) -> None:
         if self._current > 0:
             self.load_event(self._current - 1)
 
-    def _next(self) -> None:
-        self._stop_animation()
-        if self._current < self._reader.n_events - 1:
+    def next_event(self) -> None:
+        if self._current < self.reader.n_events - 1:
             self.load_event(self._current + 1)
 
-    def _nav_text(self) -> str:
-        return f"Event  {self._current + 1}  /  {self._reader.n_events}"
-
-    def _update_nav(self) -> None:
-        self._nav_lbl.setText(self._nav_text())
-        self._btn_prev.setEnabled(self._current > 0)
-        self._btn_next.setEnabled(self._current < self._reader.n_events - 1)
-
-    # ── color mode ────────────────────────────────────────────────────────────
-
-    def _set_mode(self, mode: str) -> None:
-        if self._view_multi:
-            # Multi: the button sets the content of the ACTIVE panel (the one marked ▶)
-            self._multi.set_active_key(self._key_for(mode))
-            return
-        if mode == self._color_mode:
-            return
-        self._color_mode = mode
-        self._stop_animation()
-        self._refresh_mode_buttons(mode)
-        self._render()
-
-    def _fq_hyp(self) -> str:
-        ev = self._cache.get(self._current)
-        return (ev["meta"].get("fq_fit") or {}).get("hyp", "e") if ev else "e"
-
-    def _key_for(self, mode: str) -> str:
-        if mode.startswith("attn"):
-            return f"attn:{self._attn_task}:{mode[len('attn'):]}"
-        if mode == "fqmu":
-            return "fq:mu"
-        if mode == "fqnll":
-            return f"fq:nll_{self._fq_hyp()}"
-        if mode == "fqdnll":
-            return "fq:dnll"
-        if mode == "fqfish":
-            return f"fq:fish_{self._attn_task or 'p'}"
-        return mode
-
-    def _on_multi_active(self, key: str) -> None:
-        """Buttons follow the active panel of the Multi view (its content and its network)."""
-        if key.startswith("attn:"):
-            _, task, layer = key.split(":")
-            self._attn_task = task
-            self._btn_net.setText(f"Net: {task}")
-            mode = f"attn{layer}"
-        elif key.startswith("fq:"):
-            name = key[3:]
-            mode = {"mu": "fqmu", "dnll": "fqdnll"}.get(name, "fqnll" if name.startswith("nll") else "fqfish")
-            if name.startswith("fish_") and name[5:] in self._attn_tasks:
-                self._attn_task = name[5:]
-                self._btn_net.setText(f"Net: {self._attn_task}")
-        else:
-            mode = key
-        self._color_mode = mode
-        self._refresh_mode_buttons(mode)
-        self._update_status()
-
-    def _refresh_mode_buttons(self, mode: str) -> None:
-        on = lambda b, label, col: (b.setText(f"{label}  ✓"), b.setStyleSheet(f"color:{col};"))
-        off = lambda b, label: (b.setText(f"{label}  ✗"), b.setStyleSheet("color:#6b7280;"))
-        (on if mode == "charge" else lambda b, l, c: off(b, l))(self._btn_charge, "Charge", C_CHARGE)
-        (on if mode == "time" else lambda b, l, c: off(b, l))(self._btn_time, "Time", C_TIME)
-        for l, b in enumerate(self._btn_attn):
-            (on if mode == f"attn{l + 1}" else lambda b, x, c: off(b, x))(b, f"Attn L{l + 1}", C_INFO)
-        for m, b in self._btn_fq.items():
-            (on if mode == m else lambda b, x, c: off(b, x))(b, b._label, C_INFO)
-
-    def _cycle_net(self) -> None:
-        """Next VaT network (p -> dir -> vtx) for the attention modes."""
-        if not self._attn_tasks:
-            return
-        self._stop_animation()
-        k = (self._attn_tasks.index(self._attn_task) + 1) % len(self._attn_tasks)
-        self._attn_task = self._attn_tasks[k]
-        self._btn_net.setText(f"Net: {self._attn_task}")
-        if self._view_multi:
-            self._multi.set_net(self._attn_task)   # every attention panel, layers kept
-            self._update_status()
-            return
-        self._render()
-        self._update_status()
-
-    def _mode_values(self, ev: dict) -> tuple[np.ndarray, str]:
-        """(array passed as `charge` to the display, display mode) for the current mode.
-
-        Attention modes hand the display the per-PMT attention ratio in place of the charge,
-        with mode "attn"; the time array is still the event's (animation, validity).
-        """
-        return self._values_for(ev, self._key_for(self._color_mode))
-
-    @staticmethod
-    def _values_for(ev: dict, key: str) -> tuple[np.ndarray, str]:
-        """key = charge | time | attn:<task>:<layer 1-based> -> (array, display mode)."""
-        if key.startswith("attn:"):
-            _, task, layer = key.split(":")
-            return ev["attn"][task][int(layer) - 1], "attn"
-        if key.startswith("fq:"):
-            name = key[3:]
-            mode = {"mu": "fqmu", "dnll": "fqdnll"}.get(
-                name, "fqnll" if name.startswith("nll") else "fqfish")
-            return ev["fq"][name], mode
-        return ev["charge"], key
-
-    # ── log scale ─────────────────────────────────────────────────────────────
-
-    def _toggle_log(self) -> None:
-        self._log_on = not self._log_on
-        on = self._log_on
-        self._btn_log.setText(f"Log  {'✓' if on else '✗'}")
-        self._btn_log.setStyleSheet(f"color:{C_INFO};" if on else "color:#6b7280;")
-        self._display.set_log_scale(on)
-        self._display_3d.set_log_scale(on)
-        self._multi.set_log_scale(on)
-        self._render()
-
-    # ── fixed charge scale ───────────────────────────────────────────────────
-
-    def _on_scale_changed(self) -> None:
-        self._stop_animation()
-        vmax = self._scale.fixed_max()
-        self._display.set_charge_max(vmax)
-        self._display_3d.set_charge_max(vmax)
-        self._multi.set_charge_max(vmax)
-        self._render()
-
-    def _hit_charges(self, ev: dict) -> np.ndarray:
-        q = ev["charge"][self._geom.tube_ids]
+    def _hit_charges(self, ev: Event) -> np.ndarray:
+        q = ev.charge[self.geom.tube_ids]
         return q[q > 0]
 
-    def _update_saturated(self, ev: dict) -> None:
-        vmax = self._scale.fixed_max()
-        shown = vmax is not None and self._color_mode == "charge"
-        self._scale.set_saturated(
-            n_saturated(self._hit_charges(ev), vmax) if shown else None)
+    # ── views ─────────────────────────────────────────────────────────────────
 
-    # ── vertex overlay ────────────────────────────────────────────────────────
+    def _set_view(self, name: str) -> None:
+        if name == "rings" and not self._has_rings:
+            self._status.showMessage("No ring panels: this file has no sub-events.", 3000)
+            name = "2d"
+        self._stop_animation()
+        self._view = name
+        self.btn_view[name].setChecked(True)
+        self._stack.setCurrentWidget({"2d": self._view2d, "3d": self._view3d}.get(name, self._grid))
+        self._sec_panels.setVisible(name == "panels")
+        self._sec_rings.setVisible(name == "rings")
+        if name == "panels":
+            self._grid.set_positions(layout.manual_grid(len(self._panel_keys)))
+        elif name == "rings" and self._cache:
+            self._rebuild_custom_bar()
+            self._layout_rings()
+        if self._cache:
+            self._render()
+            self._update_status()
 
-    def _toggle_vertex(self) -> None:
-        self._show_vertex = not self._show_vertex
-        on = self._show_vertex
-        self._btn_vertex.setText(f"Vertex  {'✓' if on else '✗'}")
-        self._btn_vertex.setStyleSheet(f"color:{C_EVENT};" if on else "color:#6b7280;")
-        self._update_vertex_overlay()
+    def _layout_rings(self) -> None:
+        ev = self.current_event
+        keys = [s.key for s in ev.sub_events]
+        n_true = sum(k[0] == "true" for k in keys)
+        n_reco = sum(k[0] == "reco" for k in keys)
+        pos = layout.panel_grid(n_true, ev.ring_match, n_reco)
+        vis = layout.visible_keys(keys, self._rings_view, self._rings_hidden)
+        cpos = layout.compact(pos, vis)
+        self._rings_keys = vis
+        self._grid.set_positions([cpos[k] for k in vis])
+        self.btn_rings[self._rings_view].setChecked(True)
+        self._custom_box.setVisible(self._rings_view == "custom")
 
-    def _update_vertex_overlay(self) -> None:
-        if self._cache.get(self._current) is None:
+    def set_rings_view(self, view: str) -> None:
+        if self._view != "rings":
             return
-        if self._view_multi:
-            self._multi.set_overlay(self._apply_overlay)
-        else:
-            self._apply_overlay(self._active_display)
-
-    def _apply_overlay(self, display) -> None:
-        ev = self._cache.get(self._current)
-        if ev is None:
+        if view == "true" and not any(s.group == "true" for s in self.current_event.sub_events):
+            self._status.showMessage("No true particles: pass --truth (the WCSim file).", 3000)
             return
-        meta = ev["meta"]
-        v = meta["vertex"]
-        primaries = meta.get("primaries", None)
+        self._rings_view = view
+        self._layout_rings()
+        self._render()
 
-        if primaries:
-            # New ML format: vertex star only, per-primary arrows handled below
-            display.set_vertex(
-                float(v[0]), float(v[1]), float(v[2]),
-                show=self._show_vertex,
-            )
-            display.set_primaries(primaries, v, show=self._show_vertex)
+    def _rebuild_custom_bar(self) -> None:
+        while self._custom_lay.count():
+            w = self._custom_lay.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        for i, s in enumerate(self.current_event.sub_events):
+            b = toggle(s.short, checked=s.key not in self._rings_hidden)
+            b.setMinimumWidth(0)
+            b.clicked.connect(lambda on, k=s.key: self._toggle_sub(k, on))
+            self._custom_lay.addWidget(b, i // 3, i % 3)
+
+    def _toggle_sub(self, key: tuple, on: bool) -> None:
+        (self._rings_hidden.discard if on else self._rings_hidden.add)(key)
+        self._layout_rings()
+        self._render()
+
+    def _on_panel_double_clicked(self, i: int) -> None:
+        if self._view != "rings" or i >= len(self._rings_keys):
+            return
+        if len(self._rings_keys) == 1:            # already alone: back
+            self._rings_hidden = set()
+            self._rings_view = self._rings_prev_view
         else:
-            d = meta["direction"]
-            display.set_vertex(
-                float(v[0]), float(v[1]), float(v[2]),
-                float(d[0]), float(d[1]), float(d[2]),
-                show=self._show_vertex,
-            )
-            display.set_primaries([], v, show=False)
+            self._rings_prev_view = self._rings_view
+            key = self._rings_keys[i]
+            self._rings_hidden = {s.key for s in self.current_event.sub_events} - {key}
+            self._rings_view = "custom"
+        self._rebuild_custom_bar()
+        self._layout_rings()
+        self._render()
 
-        nu_dir = meta.get("nu_dir")
-        if nu_dir is not None and np.linalg.norm(nu_dir) > 1e-6:
-            display.set_neutrino_dir(
-                float(v[0]), float(v[1]), float(v[2]),
-                float(nu_dir[0]), float(nu_dir[1]), float(nu_dir[2]),
-                show=self._show_vertex,
-            )
-        else:
-            display.set_neutrino_dir(0, 0, 0, 0, 0, 1, show=False)
+    # ── free panels ───────────────────────────────────────────────────────────
 
-    # ── theme ─────────────────────────────────────────────────────────────────
+    def _content_options(self) -> list[tuple[str, str]]:
+        return [("Charge", "charge"), ("Time", "time")] + [(n, f"map:{n}") for n in self._map_names]
 
-    def _toggle_theme(self) -> None:
-        self._dark = not self._dark
-        set_dark(self._dark, self)        # app QSS + every inline style sheet / HTML box
-        self._display.set_theme(self._dark)
-        self._display_3d.set_theme(self._dark)
-        self._multi.set_theme(self._dark)
-        self._hist.set_theme(self._dark)
-        if self._dark:
-            self._btn_theme.setText("☀  Light mode")
-            self._btn_theme.setStyleSheet("color:#facc15;")
-        else:
-            self._btn_theme.setText("🌙  Dark mode")
-            self._btn_theme.setStyleSheet("color:#6b7280;")
-        # redraw: hit PMT colours, vertex / primaries (particle colours follow the theme)
-        if self._current is not None and self._current in self._cache:
-            self._update_vertex_overlay()
+    def _add_combo(self, key: str) -> None:
+        combo = QComboBox()
+        for label, k in self._content_options():
+            combo.addItem(label, k)
+        combo.setCurrentIndex(max(0, combo.findData(key)))
+        combo.currentIndexChanged.connect(lambda _i, c=combo: self._on_combo(c))
+        self._combos.append(combo)
+        self._combo_lay.addWidget(combo)
+
+    def _on_combo(self, combo: QComboBox) -> None:
+        i = self._combos.index(combo)
+        self._panel_keys[i] = combo.currentData()
+        self._active = i
+        self._render()
+
+    def _add_panel(self) -> None:
+        if len(self._panel_keys) < MAX_PANELS:
+            self._panel_keys.append("charge")
+            self._add_combo("charge")
+            self._set_view("panels")
+
+    def _remove_panel(self) -> None:
+        if len(self._panel_keys) > 1:
+            self._panel_keys.pop()
+            self._combos.pop().deleteLater()
+            self._active = min(self._active, len(self._panel_keys) - 1)
+            self._set_view("panels")
+
+    def _on_panel_clicked(self, i: int) -> None:
+        if self._view == "panels" and i != self._active:
+            self._active = i
             self._render()
 
-    # ── 2D / 3D view toggle ───────────────────────────────────────────────────
+    # ── rendering ─────────────────────────────────────────────────────────────
 
-    @property
-    def _active_display(self):
-        return self._display_3d if self._view_3d else self._display
+    def _drawn(self, charge, time, quantity, ev: Event, levels=None):
+        pmap = ev.maps.get(quantity[4:]) if quantity.startswith("map:") else None
+        return prepare(charge, time, self.geom.tube_ids, quantity, self._log,
+                       self._scale.fixed_max(), pmap, levels)
 
-    def _toggle_view(self) -> None:
-        self._stop_animation()
-        if self._view_multi:
-            self._toggle_multi()
-        self._view_3d = not self._view_3d
-        self._stack.setCurrentIndex(1 if self._view_3d else 0)
-        self._btn_view.setText("2D view" if self._view_3d else "3D view")
-        self._btn_view.setStyleSheet(
-            f"color:{C_INFO};" if self._view_3d else "color:#6b7280;")
-        self._render()
-        self._update_vertex_overlay()
-
-    def _toggle_menu(self) -> None:
-        on = not self._right.isVisible()
-        self._right.setVisible(on)
-        self._btn_menu.setText("Menu  ▸" if on else "Menu  ◂")
-
-    def _cycle_cmap(self) -> None:
-        self._cmap_i = (self._cmap_i + 1) % len(CMAPS)
-        label, name = CMAPS[self._cmap_i]
-        self._btn_cmap.setText(f"Cmap: {label}")
-        for d in (self._display, self._display_3d, self._multi):
-            d.set_colormap(name)
-        self._render()
-
-    def _toggle_unhit(self) -> None:
-        on = self._btn_unhit.text().endswith("✗")
-        self._btn_unhit.setText(f"Unhit  {'✓' if on else '✗'}")
-        self._btn_unhit.setStyleSheet(f"color:{C_INFO};" if on else "color:#6b7280;")
-        self._display.set_unhit_visible(on)
-        self._display_3d.set_unhit_visible(on)
-        self._multi.set_unhit_visible(on)
-        self._render()
-
-    def _toggle_axes(self) -> None:
-        on = self._btn_axes.text().endswith("✗")
-        self._btn_axes.setText(f"Axes  {'✓' if on else '✗'}")
-        self._btn_axes.setStyleSheet(f"color:{C_INFO};" if on else "color:#6b7280;")
-        self._display.set_axes_visible(on)
-        self._multi.set_axes_visible(on)
-
-    def _toggle_multi(self) -> None:
-        """Side-by-side 2D panels <-> single view (2D or 3D, whichever was on)."""
-        self._stop_animation()
-        self._view_multi = not self._view_multi
-        self._stack.setCurrentIndex(2 if self._view_multi else (1 if self._view_3d else 0))
-        on = self._view_multi
-        self._btn_multi.setText(f"Multi  {'✓' if on else '✗'}")
-        self._btn_multi.setStyleSheet(f"color:{C_INFO};" if on else "color:#6b7280;")
-        self._sec_panels.setVisible(on)
-        if on:
-            self._on_multi_active(self._multi.active_key())
-        self._render()
-        self._update_vertex_overlay()
-
-    # ── PMT source toggle ─────────────────────────────────────────────────────
-
-    def _toggle_pmt_source(self) -> None:
-        current = self._reader._pmt_source
-        new_src = "sktqz" if current == "skam" else "skam"
-        if not self._reader.set_pmt_source(new_src):
-            self._status.showMessage(
-                f"Branches for '{new_src}' not found in this file.", 3000)
-            return
-        self._btn_source.setText(f"PMT: {new_src}")
-        self._cache.clear()
-        self.load_event(self._current)
-
-    # ── histograms ────────────────────────────────────────────────────────────
-
-    def _toggle_q_hist(self) -> None:
-        self._show_q_hist = not self._show_q_hist
-        on = self._show_q_hist
-        self._btn_qhist.setText(f"Q hist  {'✓' if on else '✗'}")
-        self._btn_qhist.setStyleSheet(f"color:{C_CHARGE};" if on else "color:#6b7280;")
-        self._hist.set_hist_visible("charge", on)
-        self._apply_hist_dock()
-
-    def _toggle_t_hist(self) -> None:
-        self._show_t_hist = not self._show_t_hist
-        on = self._show_t_hist
-        self._btn_thist.setText(f"T hist  {'✓' if on else '✗'}")
-        self._btn_thist.setStyleSheet(f"color:{C_TIME};" if on else "color:#6b7280;")
-        self._hist.set_hist_visible("time", on)
-        self._apply_hist_dock()
-
-    def _toggle_q_log(self) -> None:
-        self._q_log = not self._q_log
-        on = self._q_log
-        self._btn_qlog.setText(f"Q log-y  {'✓' if on else '✗'}")
-        self._btn_qlog.setStyleSheet(f"color:{C_INFO};" if on else "color:#6b7280;")
-        self._hist.set_charge_log_y(on)
-
-    def _apply_hist_dock(self) -> None:
-        """Dock is visible iff at least one histogram is on; refresh data on show."""
-        want = self._show_q_hist or self._show_t_hist
-        if want and not self._hist_dock.isVisible():
-            self._hist_dock.show()
-        elif not want and self._hist_dock.isVisible():
-            self._hist_dock.hide()
-        if want:
-            self._update_histograms()
-
-    def _update_histograms(self) -> None:
-        if not (self._show_q_hist or self._show_t_hist):
-            return
-        ev = self._cache.get(self._current)
-        if ev is None:
-            return
-        self._hist.set_event(ev["charge"], ev["time"], self._geom.tube_ids)
-
-    # ── load / render ─────────────────────────────────────────────────────────
-
-    def load_event(self, idx: int) -> None:
-        if idx not in self._cache:
-            self._cache[idx] = self._reader.load_event(idx)
-        self._current = idx
-
-        self._spin.blockSignals(True)
-        self._spin.setValue(idx)
-        self._spin.blockSignals(False)
-
-        ev   = self._cache[idx]
-        meta = ev["meta"]
-        self._info.set_event(idx, meta, self._geom.n_pmts)
-        self._info.clear_pmt_info()
-        self._display.set_selected_pmt(-1)
-        self._multi.set_selected_pmt(-1)
-        self._update_nav()
-        self._scale.set_event_max(suggested_max(self._hit_charges(ev)))
-        self._update_vertex_overlay()
-        self._render()
-        self._update_histograms()
-        self._update_status()
+    def _overlay(self, ev: Event, key: tuple | None = None) -> Optional[Overlay]:
+        if not self._overlay_on:
+            return None
+        ov = overlay_from_meta(ev.meta)
+        if key is None or key[0] == "event" or ov.vertex is None:
+            return ov
+        if key[0] == "reco":
+            return Overlay(ov.vertex, [a for i, a in enumerate(ov.arrows) if i == key[1]])
+        parents = ev.meta.get("true_parents") or []
+        d = parents[key[1]].get("direction") if key[1] < len(parents) else None
+        if d is not None and np.all(np.isfinite(d)) and np.linalg.norm(d) > 0:
+            return Overlay(ov.vertex, [Arrow(ov.vertex, d / np.linalg.norm(d), ARROW_LENGTH,
+                                             "primary", parents[key[1]]["pdg"])])
+        return Overlay(ov.vertex, [])
 
     def _render(self) -> None:
-        ev = self._cache.get(self._current)
-        if ev is None:
-            return
-        if self._view_multi:
-            self._multi.set_event(ev, self._values_for)
+        ev = self.current_event
+        q = self._quantity
+        if self._view in ("2d", "3d"):
+            v = self._view2d if self._view == "2d" else self._view3d
+            v.draw(self._drawn(ev.charge, ev.time, q, ev))
+            v.set_overlay(self._overlay(ev))
+        elif self._view == "panels":
+            labels = dict((k, l) for l, k in self._content_options())
+            for i, (v, key) in enumerate(zip(self._grid.views(), self._panel_keys)):
+                if key.startswith("map:") and key[4:] not in ev.maps:
+                    key = "charge"
+                v.draw(self._drawn(ev.charge, ev.time, key, ev))
+                v.set_title(("▶  " if i == self._active else "") + labels.get(key, key))
+                v.set_overlay(self._overlay(ev))
         else:
-            values, mode = self._mode_values(ev)
-            self._active_display.set_event(values, ev["time"], mode=mode)
-        self._update_saturated(ev)
+            q = q if q in ("charge", "time") else "charge"
+            subs = [ev.sub_event(k) for k in self._rings_keys]
+            levels = None
+            if not (q == "charge" and self._scale.fixed_max() is not None):
+                levels = shared_levels([displayed(s.charge, s.time, self.geom.tube_ids, q,
+                                                  self._log)[:2] for s in subs])
+            for v, s in zip(self._grid.views(), subs):
+                v.draw(self._drawn(s.charge, s.time, q, ev, levels))
+                v.set_title("<br>".join(s.title))
+                v.set_overlay(self._overlay(ev, s.key))
+        fixed = self._scale.fixed_max()
+        self._scale.set_saturated(n_saturated(self._hit_charges(ev), fixed)
+                                  if fixed is not None and q == "charge" else None)
+        self.btn_charge.setChecked(q == "charge")
+        self.btn_time.setChecked(q == "time")
 
     def _update_status(self, extra: str = "") -> None:
-        ev   = self._cache.get(self._current)
-        meta = ev["meta"] if ev else {}
-        nhit     = meta.get("nhits", "?")
-        nu_energy = meta.get("nu_energy", float("nan"))
-        energy    = meta.get("energy",    float("nan"))
-        e_val     = nu_energy if np.isfinite(nu_energy) else energy
-        msg = (
-            f"{self._reader.path.name}"
-            f"  ·  event {self._current}/{self._reader.n_events - 1}"
-            f"  ·  {nhit} hit PMTs"
-            + (f"  ·  VaT {self._attn_task} CLS attention, layer {self._color_mode[4:]}"
-               if self._color_mode.startswith("attn") else "")
-            + (f"  ·  fiTQun {self._key_for(self._color_mode)[3:]}, all PMTs"
-               if self._color_mode.startswith("fq") else "")
-        )
-        if np.isfinite(e_val):
-            msg += f"  ·  {e_val:.1f} MeV"
+        ev = self.current_event
+        e = ev.meta.get("nu_energy", float("nan"))
+        e = e if np.isfinite(e) else ev.meta.get("energy", float("nan"))
+        msg = (f"{self.reader.path.name}  ·  {self.reader.format}  ·  event {self._current}/"
+               f"{self.reader.n_events - 1}  ·  {ev.meta.get('nhits', ev.n_hit)} hits  ·  "
+               f"{self._quantity}  ·  view {self._view}")
+        if np.isfinite(e):
+            msg += f"  ·  E_tot {e:.1f} MeV"
         if extra:
             msg += f"  ·  {extra}"
         self._status.showMessage(msg)
 
+    # ── controls ──────────────────────────────────────────────────────────────
+
+    def set_quantity(self, q: str) -> None:
+        self._stop_animation()
+        if self._view == "panels":
+            self._panel_keys[self._active] = q
+            c = self._combos[self._active]
+            c.blockSignals(True)
+            c.setCurrentIndex(max(0, c.findData(q)))
+            c.blockSignals(False)
+        self._quantity = q
+        self._render()
+        self._update_status()
+
+    def reset_zoom(self) -> None:
+        """Frame the whole detector again in every 2D view."""
+        for v in [self._view2d, *self._grid.views()]:
+            v.fit()
+
+    def toggle_log(self) -> None:
+        self._log = not self._log
+        self.btn_log.setChecked(self._log)
+        self._render()
+
+    def _on_scale_changed(self) -> None:
+        self._stop_animation()
+        self._render()
+
+    def toggle_overlay(self) -> None:
+        self._overlay_on = not self._overlay_on
+        self.btn_overlay.setChecked(self._overlay_on)
+        self._render()
+
+    def toggle_axes(self) -> None:
+        self._axes = not self._axes
+        self.btn_axes.setChecked(self._axes)
+        self._view2d.set_axes_visible(self._axes)
+        self._grid.set_axes_visible(self._axes)
+
+    def toggle_unhit(self) -> None:
+        self._unhit = not self._unhit
+        self.btn_unhit.setChecked(self._unhit)
+        for v in (self._view2d, self._view3d, self._grid):
+            v.set_unhit_visible(self._unhit)
+
+    def cycle_cmap(self) -> None:
+        self._cmap_i = (self._cmap_i + 1) % len(CMAPS)
+        label, name = CMAPS[self._cmap_i]
+        self.btn_cmap.setText(f"Cmap: {label}")
+        for v in (self._view2d, self._view3d, self._grid):
+            v.set_colormap(name)
+        self._render()
+
+    def cycle_projection(self) -> None:
+        projs = self.geom.projections
+        if len(projs) < 2:
+            self._status.showMessage("Only the unrolled projection: pass --mapping for the CNN image.", 3000)
+            return
+        self._projection = projs[(projs.index(self._projection) + 1) % len(projs)]
+        self.btn_proj.setText(f"Proj: {self._projection}")
+        self._view2d.set_geometry(self.geom, self._projection)
+        self._grid.set_geometry(self.geom, self._projection)
+        self._render()
+
+    def toggle_theme(self) -> None:
+        self._dark = not self._dark
+        set_dark(self._dark)
+        for v in (self._view2d, self._view3d, self._grid):
+            v.set_theme(self._dark)
+        self._hist.set_theme(self._dark)
+        self._info.retheme()
+        self.btn_theme.setText("Light mode" if self._dark else "Dark mode")
+        self._render()
+
+    def toggle_menu(self) -> None:
+        on = not self._right.isVisible()
+        self._right.setVisible(on)
+        self.btn_menu.setText("Menu ▸" if on else "Menu ◂")
+
+    def _toggle_hist(self, which: str) -> None:
+        on = (self.btn_qhist if which == "charge" else self.btn_thist).isChecked()
+        self._hist.set_hist_visible(which, on)
+        want = self.btn_qhist.isChecked() or self.btn_thist.isChecked()
+        self._hist_dock.setVisible(want)
+        self._update_hist()
+
+    def _toggle_qlog(self) -> None:
+        self._hist.set_charge_log_y(self.btn_qlog.isChecked())
+
+    def _update_hist(self) -> None:
+        if self._hist_dock.isVisible():
+            ev = self.current_event
+            self._hist.set_event(ev.charge, ev.time, self.geom.tube_ids)
+
+    def _toggle_pmt_source(self) -> None:
+        sources = self.reader.pmt_sources
+        new = sources[(sources.index(self.reader.pmt_source) + 1) % len(sources)]
+        if self.reader.set_pmt_source(new):
+            self.btn_source.setText(f"PMT: {new}")
+            self._cache.clear()
+            self.load_event(self._current)
+
     # ── PMT click ─────────────────────────────────────────────────────────────
 
-    def _on_pmt_clicked(self, tube_id: int) -> None:
-        if self._view_multi:
-            self._multi.set_selected_pmt(tube_id)
-        elif not self._view_3d:
-            self._display.set_selected_pmt(tube_id)
-        if tube_id < 0:
-            self._info.clear_pmt_info()
+    def _clear_pmt(self) -> None:
+        self._info.clear_pmt_info()
+        self._view2d.set_selected_pmt(-1)
+        self._grid.set_selected_pmt(-1)
+
+    def _on_pmt_clicked(self, row: int) -> None:
+        if row < 0:
+            self._clear_pmt()
             return
-        ev = self._cache.get(self._current)
-        if ev is None:
-            return
-        charge = float(ev["charge"][tube_id])
-        time   = float(ev["time"][tube_id])
-        pos_3d = self._geom.positions[tube_id]
-        extra = []
-        for task in self._attn_tasks:
-            a = ev["attn"][task][:, tube_id]
-            extra.append((f"attn {task} L1-{a.size}", " ".join(f"{x:.2f}" for x in a)))
-        fq = ev.get("fq") or {}
-        if fq:
-            v = {k: float(a[tube_id]) for k, a in fq.items()}
-            extra += [("fq μ pred", f"{v['mu']:.3g} p.e."),
-                      ("fq −lnL e / μ", f"{v['nll_e']:.3f} / {v['nll_mu']:.3f}"),
-                      ("fq Fisher p/dir/vtx", f"{v['fish_p']:.2f} / {v['fish_dir']:.2f} / {v['fish_vtx']:.2f}")]
-        self._info.show_pmt_info(tube_id, charge, time, pos_3d, extra=extra)
+        self._view2d.set_selected_pmt(row)
+        self._grid.set_selected_pmt(row)
+        ev = self.current_event
+        extra = [(name, f"{float(m.values[row]):.4g}") for name, m in ev.maps.items()]
+        for s in ev.sub_events[1:]:
+            if s.charge[row] > 0:
+                extra.append((s.short, f"{float(s.charge[row]):.2f} p.e."))
+        self._info.show_pmt_info(row, float(ev.charge[row]), float(ev.time[row]),
+                                 self.geom.positions[row], extra)
 
     # ── animation ─────────────────────────────────────────────────────────────
 
-    def _toggle_run(self) -> None:
+    def toggle_run(self) -> None:
         if self._timer.isActive():
             self._stop_animation()
         else:
             self._start_animation()
 
     def _start_animation(self) -> None:
-        if self._view_multi:
-            self._status.showMessage("Animation runs in the single view (leave Multi with M).")
+        if self._view not in ("2d", "3d"):
+            self._status.showMessage("The animation runs in the 2D and 3D views.", 3000)
+            self.btn_run.setChecked(False)
             return
-        if self._color_mode.startswith("fq"):
-            self._status.showMessage("No animation of the fiTQun maps (they include unhit PMTs).")
-            return
-        ev = self._cache.get(self._current)
-        if ev is None:
-            return
-        charge, time = ev["charge"], ev["time"]
-        ids = self._geom.tube_ids
-        hit = (charge[ids] > 0) & np.isfinite(time[ids])
+        ev = self.current_event
+        t = ev.time[self.geom.tube_ids]
+        hit = (ev.charge[self.geom.tube_ids] > 0) & np.isfinite(t)
         if not hit.any():
-            self._status.showMessage("No hit PMTs to animate.")
+            self.btn_run.setChecked(False)
             return
-
-        t_hits = np.sort(time[ids][hit])
-        quantiles = np.linspace(0.0, 1.0, self._anim_total_frames)
-        self._anim_frame_times = np.quantile(t_hits, quantiles)
-
-        values, self._anim_mode = self._mode_values(ev)
-        v = time[ids][hit] if self._anim_mode == "time" else values[ids][hit]
-        self._anim_vmin    = float(v.min())
-        self._anim_vmax    = float(v.max())
-        if self._anim_mode == "attn":            # same robust range as the static map
-            self._anim_vmin, self._anim_vmax = (float(x) for x in np.percentile(v[v > 0], [1.0, 99.0]))
-        self._anim_charge  = values
-        self._anim_time    = time
-        self._anim_frame   = 0
-
-        self._set_controls_enabled(False)
-        self._btn_run.setText("■  Stop")
-        self._btn_run.setStyleSheet(f"color:{C_EVENT};")
-        self._btn_run.setEnabled(True)
+        self._anim = dict(times=np.quantile(np.sort(t[hit]), np.linspace(0, 1, 200)), frame=0,
+                          drawn=self._drawn(ev.charge, ev.time, self._quantity, ev), t=t)
+        self.btn_run.setChecked(True)
+        self.btn_run.setText("■ Stop")
         self._timer.start()
         self._anim_step()
 
     def _anim_step(self) -> None:
-        if self._anim_frame_times is None:
-            self._stop_animation()
+        a = self._anim
+        if a is None:
             return
-        t_cursor = float(self._anim_frame_times[self._anim_frame])
-        self._active_display.set_event_at_time(
-            self._anim_charge, self._anim_time, t_cursor,
-            mode=self._anim_mode,
-            vmin=self._anim_vmin, vmax=self._anim_vmax,
-        )
-        ids  = self._geom.tube_ids
-        seen = int(np.count_nonzero(
-            (self._anim_charge[ids] > 0)
-            & np.isfinite(self._anim_time[ids])
-            & (self._anim_time[ids] <= t_cursor)
-        ))
-        self._update_status(
-            f"[anim] t={t_cursor:.1f} ns  {seen} PMTs"
-            f"  frame {self._anim_frame + 1}/{self._anim_total_frames}"
-        )
-        self._anim_frame += 1
-        if self._anim_frame >= self._anim_total_frames:
-            self._finish_animation()
-
-    def _finish_animation(self) -> None:
-        self._timer.stop()
-        self._anim_frame_times = None
-        self._btn_run.setText("▶  Run event")
-        self._btn_run.setStyleSheet("color:#6b7280;")
-        self._set_controls_enabled(True)
-        self._render()
+        cursor = float(a["times"][a["frame"]])
+        seen = np.isfinite(a["t"]) & (a["t"] <= cursor)
+        (self._view2d if self._view == "2d" else self._view3d).draw(a["drawn"], seen)
+        self._update_status(f"[anim] t={cursor:.1f} ns  {int(seen.sum())} PMTs  "
+                            f"frame {a['frame'] + 1}/{a['times'].size}")
+        a["frame"] += 1
+        if a["frame"] >= a["times"].size:
+            self._stop_animation()
 
     def _stop_animation(self) -> None:
-        if not self._timer.isActive():
+        if self._anim is None:
             return
-        self._finish_animation()
-
-    def _set_controls_enabled(self, enabled: bool) -> None:
-        for w in (self._btn_prev, self._btn_next, self._spin, self._btn_go,
-                  self._btn_charge, self._btn_time, self._btn_log,
-                  self._btn_vertex, self._btn_view, *self._btn_attn, *self._btn_fq.values(),
-                  *([self._btn_net] if self._btn_net is not None else [])):
-            w.setEnabled(enabled)
+        self._timer.stop()
+        self._anim = None
+        self.btn_run.setChecked(False)
+        self.btn_run.setText("▶ Run")
+        self._render()

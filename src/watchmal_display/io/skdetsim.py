@@ -1,8 +1,9 @@
 """
 SKDETSIM ROOT event reader.
 
-Expands sparse (tube_id, charge, time) hit arrays into dense lookup arrays
-indexed by tube_id so the display widget can access PMT data directly by index.
+Expands sparse (tube_id, charge, time) hit arrays into the dense per-row arrays of
+:class:`~watchmal_display.event.Event`. SKDETSIM tube_ids are 1-based cable numbers, the geometry
+rows themselves. Needs the ``root`` extra (uproot, awkward).
 
 pmt_source='skam'  → branches: tube_ids / pmt_charge / pmt_time
 pmt_source='sktqz' → branches: sktqz_pmt_id / sktqz_pmt_charge / sktqz_pmt_time
@@ -17,7 +18,8 @@ import awkward as ak
 import numpy as np
 import uproot
 
-from .geometry import SKGeometry
+from ..event import Event
+from ..geometry import Geometry
 
 # Scalar branches always loaded (missing ones are silently skipped)
 _META_BRANCHES = [
@@ -53,14 +55,18 @@ _SKTQZ_KEYS = ("sktqz_pmt_id", "sktqz_pmt_charge", "sktqz_pmt_time")
 class SKDETSIMReader:
     """Lazy reader: opens the ROOT file once, loads one event at a time."""
 
+    format = "skdetsim"
+
     def __init__(
         self,
         file_path: str | Path,
-        tree_name: str,
-        geometry: SKGeometry,
+        geometry: Geometry,
+        tree: str = "data",
         pmt_source: str = "skam",
     ) -> None:
+        tree_name = tree
         self.path = Path(file_path)
+        self.geometry = geometry
         self._geom = geometry
         self._pmt_source = pmt_source
 
@@ -92,6 +98,16 @@ class SKDETSIMReader:
         self._ml_vector_keys = [k for k in _ML_VECTOR_BRANCHES if k in keys]
         self._ml_sec_keys    = [k for k in _ML_SEC_BRANCHES    if k in keys]
 
+    @property
+    def pmt_sources(self) -> list[str]:
+        """Hit sets present in the file (the viewer offers a toggle when there are two)."""
+        return [n for n, (k, _, _) in (("skam", _SKAM_KEYS), ("sktqz", _SKTQZ_KEYS))
+                if k in self._all_keys]
+
+    @property
+    def pmt_source(self) -> str:
+        return self._pmt_source
+
     def set_pmt_source(self, source: str) -> bool:
         """Switch PMT branch set. Returns False if branches are absent."""
         id_k, q_k, t_k = _SKTQZ_KEYS if source == "sktqz" else _SKAM_KEYS
@@ -118,7 +134,7 @@ class SKDETSIMReader:
 
     # ── per-event load ────────────────────────────────────────────────────────
 
-    def load_event(self, idx: int) -> dict[str, Any]:
+    def load_event(self, idx: int) -> Event:
         if idx < 0 or idx >= self._n_events:
             raise IndexError(f"event {idx} out of range [0, {self._n_events})")
 
@@ -215,9 +231,12 @@ class SKDETSIMReader:
             n_pri = meta.get("n_pri", len(pdgs))
             primaries = []
             for i in range(n_pri):
+                p = np.array([_g(px_arr, i), _g(py_arr, i), _g(pz_arr, i)])
+                p_mag = float(np.linalg.norm(p))
                 primaries.append({
                     "pdg":        int(pdgs[i]) if i < len(pdgs) else 0,
-                    "px":         _g(px_arr, i), "py": _g(py_arr, i), "pz": _g(pz_arr, i),
+                    "direction":  p / p_mag if p_mag > 1e-6 else np.full(3, np.nan),
+                    "p":          p_mag,
                     "start":      np.array([_g(sx_arr, i, np.nan),
                                             _g(sy_arr, i, np.nan),
                                             _g(sz_arr, i, np.nan)]),
@@ -240,4 +259,4 @@ class SKDETSIMReader:
 
             meta["primaries"] = primaries
 
-        return {"charge": charge_dense, "time": time_dense, "meta": meta}
+        return Event(index=idx, charge=charge_dense, time=time_dense, meta=meta)

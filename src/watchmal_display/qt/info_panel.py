@@ -1,306 +1,225 @@
 """
-Right-side info panel.
-
-Layout:
-  ┌───────────────────────────────┐
-  │  Event Info  (hits, ν, mode)  │
-  ├───────────────────────────────┤
-  │  Topology    (rings, dwall…)  │
-  ├───────────────────────────────┤
-  │  Primaries   (per-particle)   │
-  ├───────────────────────────────┤
-  │  Selected PMT  (on click)     │
-  └───────────────────────────────┘
+Right-hand info: Event, Particles (primaries, or the single particle), Rings (multi-ring files)
+and the clicked PMT. HTML is built from the current palette when rendered, and re-rendered by
+``retheme()`` on a theme change.
 """
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 import numpy as np
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import (
-    QFrame, QLabel, QSplitter, QTextEdit, QVBoxLayout, QWidget,
-)
+from PyQt6.QtWidgets import QFrame, QTextEdit, QVBoxLayout, QWidget
 
+from .. import particles
 from .side_panel import Collapsible
-from .theme import C_CHARGE, C_EVENT, C_INFO, C_TIME, neut_mode_name, pdg_color_hex, pdg_sym
-
-_TABLE = "width:100%;border-collapse:collapse;"
+from .theme import is_dark, pal
 
 
-def _row(label: str, val: str, col: str = "#c8cdd8") -> str:
-    return (
-        f"<tr>"
-        f"<td style='color:#6b7280;padding:2px 8px 2px 0;white-space:nowrap'>{label}</td>"
-        f"<td style='color:{col};text-align:right;padding:2px 0'>{val}</td>"
-        f"</tr>"
-    )
-
-
-def _section_label(text: str) -> QLabel:
-    lbl = QLabel(f"  {text}")
-    lbl.setStyleSheet(
-        "color:#e8ecf4; font-weight:bold; font-size:12px;"
-        "padding:6px 0; background:#13161d;"
-        "border-bottom:1px solid #252a36;"
-    )
-    return lbl
-
-
-def _text_box() -> QTextEdit:
+def _box() -> QTextEdit:
     box = QTextEdit()
     box.setReadOnly(True)
     box.setFrameShape(QFrame.Shape.NoFrame)
-    box.setStyleSheet("background:transparent; border:none; font-size:11px;")
     return box
 
 
-def _section(title: str) -> tuple[QWidget, QTextEdit]:
-    w = QWidget()
-    lay = QVBoxLayout(w)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(0)
-    box = _text_box()
-    lay.addWidget(box)
-    return w, box
+def _fin(x) -> bool:
+    try:
+        return bool(np.all(np.isfinite(x)))
+    except TypeError:
+        return False
+
+
+def _v3(v, dec=0) -> str:
+    return "(" + ", ".join(f"{c:.{dec}f}" for c in v) + ")"
+
+
+class _Table:
+    def __init__(self) -> None:
+        self.p = pal()
+        self.rows: list[str] = []
+
+    def row(self, label: str, val: str, color: str = "TEXT") -> None:
+        c = self.p.get(color, color)
+        self.rows.append(f"<tr><td style='color:{self.p['MUTED']};padding:2px 8px 2px 0;"
+                         f"white-space:nowrap'>{label}</td><td style='color:{c};text-align:right;"
+                         f"padding:2px 0'>{val}</td></tr>")
+
+    def head(self, html: str) -> None:
+        self.rows.append(f"<tr><td colspan='2' style='padding:6px 0 1px 0;border-top:1px solid "
+                         f"{self.p['BORDER']}'>{html}</td></tr>")
+
+    def html(self) -> str:
+        return "<table style='width:100%;border-collapse:collapse'>" + "".join(self.rows) + "</table>"
 
 
 class InfoPanel(QWidget):
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(0)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self._event, self._parts, self._rings, self._pmt = _box(), _box(), _box(), _box()
+        self._sec_event = Collapsible("Event", self._event, stretch=True)
+        self._sec_parts = Collapsible("Particles", self._parts, stretch=True)
+        self._sec_rings = Collapsible("Rings", self._rings, stretch=True)
+        self._sec_pmt = Collapsible("PMT", self._pmt, stretch=True)
+        for s in (self._sec_event, self._sec_parts, self._sec_rings, self._sec_pmt):
+            lay.addWidget(s, 1)
+        self._sec_rings.setVisible(False)
+        self._sec_pmt.setVisible(False)
+        self._args: Optional[tuple] = None
+        self._pmt_args: Optional[tuple] = None
 
-        event_w,    self._event_box    = _section("Event Info")
-        topo_w,     self._topo_box     = _section("Topology")
-        particle_w, self._particle_box = _section("Primaries")
-        # Collapsible sections (−/+ in each header); the text boxes share the height.
-        self.sections = [Collapsible(t, w, stretch=True)
-                         for t, w in (("Event Info", event_w), ("Topology", topo_w),
-                                      ("Primaries", particle_w))]
-        for c in self.sections:
-            root.addWidget(c, 1)
+    @property
+    def sections(self) -> list[Collapsible]:
+        return [self._sec_event, self._sec_parts, self._sec_rings, self._sec_pmt]
 
-        # ── PMT section (hidden until a PMT is clicked) ───────────────────────
-        self._pmt_body = _text_box()
-        self._pmt_section = Collapsible("PMT", self._pmt_body, stretch=True)
-        self._pmt_hdr = self._pmt_section.title
-        self._pmt_section.setVisible(False)
-        root.addWidget(self._pmt_section, 1)
+    def retheme(self) -> None:
+        if self._args is not None:
+            self.set_event(*self._args)
+        if self._pmt_args is not None:
+            self.show_pmt_info(*self._pmt_args)
 
-    # ── public API ─────────────────────────────────────────────────────────────
+    # ── event ─────────────────────────────────────────────────────────────────
 
-    def set_event(self, event_idx: int, meta: dict[str, Any], n_total_pmts: int) -> None:
-        nhit    = meta.get("nhits", 0)
-        energy  = meta.get("energy", float("nan"))
-        pdg     = meta.get("particle_pdg", 0)
-        evtype  = meta.get("event_type", -1)
-        trig    = meta.get("trigger_time", float("nan"))
-        ndigi   = meta.get("n_digi_hits", 0)
-
-        # ML-format fields
-        nu_energy     = meta.get("nu_energy",      float("nan"))
-        nu_pdg        = meta.get("nu_pdg",         None)
-        target_pdg    = meta.get("target_pdg",     None)
-        mode          = meta.get("mode",            None)
-        n_pri         = meta.get("n_pri",           None)
-        n_visible_pri = meta.get("n_visible_pri",   None)
-
-        # ── Event Info ──────────────────────────────────────────────────────
-        html = f"<table style='{_TABLE}'>"
-        html += _row("event #",   str(event_idx),                C_EVENT)
-        role = meta.get("selection_role")
-        if role:
+    def set_event(self, idx: int, meta: dict[str, Any], n_pmts: int) -> None:
+        self._args = (idx, meta, n_pmts)
+        t = _Table()
+        t.row("event #", str(idx), "EVENT")
+        if meta.get("group"):
+            t.row("group", str(meta["group"]))
+        if meta.get("selection_role"):
             kin = meta.get("selection_kin", "")
-            html += _row(f"selected on {kin}" if kin else "selected as",
-                         role.replace("+", ", ").replace("_", " "), "#f59e0b")
-        html += _row("hit PMTs",  f"{nhit:,} / {n_total_pmts:,}", C_CHARGE)
-        html += _row("digi hits", f"{ndigi:,}",                   C_CHARGE)
-        if np.isfinite(nu_energy):
-            html += _row("ν energy", f"{nu_energy:.1f} MeV", C_INFO)
-        elif np.isfinite(energy):
-            html += _row("energy",   f"{energy:.1f} MeV",    C_INFO)
-        if mode is not None:
-            html += _row("mode",     neut_mode_name(mode),    "#c8cdd8")
-        if nu_pdg is not None:
-            html += _row("neutrino", f"{pdg_sym(nu_pdg)}  ({nu_pdg})", C_INFO)
-        if target_pdg is not None:
-            html += _row("target",   f"{pdg_sym(target_pdg)}  ({target_pdg})", "#c8cdd8")
-        if n_pri is not None:
-            vis_str = f"{n_visible_pri} visible" if n_visible_pri is not None else ""
-            html += _row("primaries", f"{n_pri}  ({vis_str})", "#c8cdd8")
-        n_sec         = meta.get("n_sec",        None)
-        n_visible_sec = meta.get("n_visible_sec", None)
-        n_dcye        = meta.get("n_dcye_truth",  None)
-        if n_sec is not None:
-            vis_str = f"{n_visible_sec} visible" if n_visible_sec is not None else ""
-            html += _row("secondaries", f"{n_sec}  ({vis_str})", "#c8cdd8")
-        if n_dcye is not None:
-            html += _row("decay-e (truth)", str(n_dcye), "#c8cdd8")
-        html += _row("event type",   str(evtype),        "#c8cdd8")
-        html += _row("trigger time", f"{trig:.1f} ns",   C_TIME)
-        dwall  = meta.get("dwall",  float("nan"))
-        towall = meta.get("towall", float("nan"))
-        if np.isfinite(dwall):
-            html += _row("dwall",  f"{dwall:.1f} cm",  "#c8cdd8")
-        if np.isfinite(towall):
-            html += _row("towall", f"{towall:.1f} cm", "#c8cdd8")
-        html += "</table>"
-        self._event_box.setHtml(html)
-
-        # ── Topology (NEUT truth) ───────────────────────────────────────────
-        dwall_v  = meta.get("dwall_vertex", float("nan"))
-        n_rings  = meta.get("n_true_rings_v1", None)
-
-        topo = f"<table style='{_TABLE}'>"
-        if n_rings is not None:
-            topo += _row("true rings", str(n_rings), C_INFO)
-        if np.isfinite(dwall_v):
-            topo += _row("dwall (true vtx)", f"{dwall_v:.1f} cm", "#c8cdd8")
-        topo += "</table>"
-        self._topo_box.setHtml(topo)
-
-        # ── Primaries ───────────────────────────────────────────────────────
-        primaries = meta.get("primaries", None)
-        if primaries:
-            self._particle_box.setHtml(self._primaries_html(primaries))
-        else:
-            vertex = meta.get("vertex",    np.full(3, np.nan))
-            direc  = meta.get("direction", np.full(3, np.nan))
-            stop   = meta.get("stop",      np.full(3, np.nan))
-
-            def fmt3(v): return f"({v[0]:.0f}, {v[1]:.0f}, {v[2]:.0f}) cm"
-            # direction is a unit vector — show decimals, no length unit
-            def fmt_dir(v): return f"({v[0]:.3f}, {v[1]:.3f}, {v[2]:.3f})"
-
-            html2 = f"<table style='{_TABLE}'>"
-            html2 += _row("PDG",       f"{pdg_sym(pdg)}  ({pdg})", C_EVENT)
-            html2 += _row("vertex",    fmt3(vertex),    "#c8cdd8")
-            html2 += _row("direction", fmt_dir(direc),  "#c8cdd8")
-            html2 += _row("stop",      fmt3(stop),      "#c8cdd8")
-            vp = meta.get("vat_pred") or {}
-            if vp:
-                p_true = meta.get("momentum", float("nan"))
-                if "p" in vp:
-                    dp = (vp["p"][0] - p_true) / p_true * 100 if np.isfinite(p_true) else float("nan")
-                    html2 += _row("p true", f"{p_true:.1f} MeV/c", "#c8cdd8")
-                    html2 += _row("VaT p", f"{vp['p'][0]:.1f} MeV/c  ({dp:+.1f} %)", C_INFO)
-                if "dir" in vp:
-                    d = vp["dir"] / np.linalg.norm(vp["dir"])
-                    ang = np.degrees(np.arccos(np.clip(np.dot(d, direc / np.linalg.norm(direc)), -1, 1)))
-                    html2 += _row("VaT dir", f"{fmt_dir(d)}  ({ang:.2f}°)", C_INFO)
-                if "vtx" in vp:
-                    html2 += _row("VaT vertex", f"{fmt3(vp['vtx'])}  "
-                                  f"({np.linalg.norm(vp['vtx'] - vertex):.1f} cm)", C_INFO)
-            fq = meta.get("fq_fit")
-            if fq:
-                # fiTQun 1R fit dumped for the per-PMT maps (no in-gate, no total-charge term)
-                p_true = meta.get("momentum", float("nan"))
-                dp = (fq["p"] - p_true) / p_true * 100 if np.isfinite(p_true) else float("nan")
-                ang = np.degrees(np.arccos(np.clip(np.dot(fq["dir"], direc / np.linalg.norm(direc)), -1, 1)))
-                h = "e" if fq["hyp"] == "e" else "μ"
-                html2 += _row(f"fq 1R{h} p", f"{fq['p']:.1f} MeV/c  ({dp:+.1f} %)", "#f59e0b")
-                html2 += _row(f"fq 1R{h} dir", f"{fmt_dir(fq['dir'])}  ({ang:.2f}°)", "#f59e0b")
-                html2 += _row(f"fq 1R{h} vertex", f"{fmt3(fq['vtx'])}  "
-                              f"({np.linalg.norm(fq['vtx'] - vertex):.1f} cm)", "#f59e0b")
-                if "nll_mu" in fq:
-                    html2 += _row("fq −lnL μ − e", f"{fq['nll_mu'] - fq['nll_e']:+.1f}", "#f59e0b")
-            html2 += "</table>"
-            self._particle_box.setHtml(html2)
+            t.row(f"selected on {kin}" if kin else "selected as",
+                  meta["selection_role"].replace("+", ", ").replace("_", " "), "WARN")
+        t.row("hit PMTs", f"{meta.get('nhits', 0):,} / {n_pmts:,}", "CHARGE")
+        if meta.get("n_digi_hits"):
+            t.row("digi hits", f"{meta['n_digi_hits']:,}", "CHARGE")
+        if meta.get("n_repeats_dropped"):
+            t.row("repeat hits dropped", f"{meta['n_repeats_dropped']:,}", "MUTED")
+        nu_e = meta.get("nu_energy", float("nan"))
+        if _fin(nu_e):
+            t.row("ν energy", f"{nu_e:.1f} MeV", "INFO")
+        for key, label in (("energy", "E_tot"), ("momentum", "p")):
+            v = meta.get(key, float("nan"))
+            if _fin(v):
+                t.row(label, f"{v:.1f} MeV" + ("/c" if key == "momentum" else ""), "INFO")
+        if meta.get("mode") is not None:
+            t.row("mode", particles.neut_mode_name(meta["mode"]))
+        if meta.get("nu_pdg") is not None:
+            t.row("neutrino", f"{particles.symbol(meta['nu_pdg'])}  ({meta['nu_pdg']})", "INFO")
+        if meta.get("target_pdg") is not None:
+            t.row("target", f"{particles.symbol(meta['target_pdg'])}  ({meta['target_pdg']})")
+        for key, label in (("n_pri", "primaries"), ("n_sec", "secondaries")):
+            if meta.get(key) is not None:
+                vis = meta.get(f"n_visible_{key[2:]}")
+                t.row(label, f"{meta[key]}" + (f"  ({vis} visible)" if vis is not None else ""))
+        if meta.get("n_true_rings_v1") is not None:
+            t.row("true rings", str(meta["n_true_rings_v1"]), "INFO")
+        if meta.get("n_dcye_truth") is not None:
+            t.row("decay-e (truth)", str(meta["n_dcye_truth"]))
+        if meta.get("event_type", -1) not in (-1, None):
+            t.row("event type", str(meta["event_type"]))
+        if _fin(meta.get("trigger_time", float("nan"))):
+            t.row("trigger time", f"{meta['trigger_time']:.1f} ns", "TIME")
+        for key in ("dwall", "towall", "dwall_vertex"):
+            if _fin(meta.get(key, float("nan"))):
+                t.row(key, f"{meta[key]:.1f} cm")
+        for key in ("fully_contained", "veto", "veto2"):
+            if key in meta:
+                t.row(key, str(bool(meta[key])))
+        if "tube_id_base" in meta:
+            t.row("tube_id base", str(meta["tube_id_base"]), "MUTED")
+        self._event.setHtml(t.html())
+        self._parts.setHtml(self._particles_html(meta))
+        rings = self._rings_html(meta)
+        self._sec_rings.setVisible(bool(rings))
+        self._rings.setHtml(rings)
 
     @staticmethod
-    def _primaries_html(primaries: list) -> str:
-        parts = []
-        for i, p in enumerate(primaries):
-            pdg    = p["pdg"]
-            px, py, pz = p["px"], p["py"], p["pz"]
-            mass   = p["mass"]
-            p_mag  = float(np.sqrt(px**2 + py**2 + pz**2))
-            e_tot  = float(np.sqrt(p_mag**2 + mass**2))
-            ke     = e_tot - mass
-            vis    = p["is_visible"]
-            iflvc  = p.get("iflvc", -1)
-            towall = p.get("towall", float("nan"))
-            n_sec  = p.get("n_sec",  None)
-            sx, sy, sz = p["start"]
+    def _particles_html(meta: dict) -> str:
+        t = _Table()
+        dark = is_dark()
+        prims = meta.get("primaries") or []
+        if prims and meta.get("n_rings") is None:
+            for i, p in enumerate(prims):
+                pdg = int(p.get("pdg", 0))
+                m = p.get("mass", particles.mass(pdg))
+                t.head(f"<span style='color:{particles.color_hex(pdg, dark)};font-weight:bold'>"
+                       f"[{i + 1}] {particles.symbol(pdg)}</span> <span style='color:{t.p['MUTED']}'>"
+                       f"({pdg})" + (f"  m₀ = {m:.1f} MeV" if _fin(m) else "") + "</span>")
+                pm = p.get("p", float("nan"))
+                if _fin(pm):
+                    t.row("|p|", f"{pm:.0f} MeV/c")
+                    if _fin(m):
+                        t.row("KE", f"{np.hypot(pm, m) - m:.0f} MeV")
+                if _fin(p.get("energy", float("nan"))):
+                    t.row("E_tot", f"{p['energy']:.0f} MeV")
+                if _fin(p.get("direction", np.nan)):
+                    t.row("direction", _v3(p["direction"], 2))
+                if "iflvc" in p:
+                    t.row("iflvc", f"{p['iflvc']} ({'exited' if p['iflvc'] != 0 else 'absorbed'})")
+                if "is_visible" in p:
+                    t.row("Cherenkov", "✓" if p["is_visible"] else "✗", "GOOD" if p["is_visible"] else "MUTED")
+                if _fin(p.get("start", np.nan)):
+                    t.row("vtx", _v3(p["start"]) + " cm")
+                if _fin(p.get("towall", np.nan)):
+                    t.row("towall", f"{p['towall']:.0f} cm")
+                if p.get("n_sec") is not None:
+                    t.row("secondaries", str(p["n_sec"]))
+            return t.html()
+        pdg = int(meta.get("particle_pdg", 0))
+        if pdg:
+            t.row("PDG", f"{particles.symbol(pdg)}  ({pdg})", "EVENT")
+        for key, label, dec, unit in (("vertex", "vertex", 0, " cm"), ("direction", "direction", 3, ""),
+                                      ("stop", "stop", 0, " cm")):
+            v = meta.get(key)
+            if v is not None and _fin(v):
+                t.row(label, _v3(v, dec) + unit)
+        return t.html()
 
-            col      = pdg_color_hex(pdg)
-            sym      = pdg_sym(pdg)
-            fsi_exit = iflvc != 0
-            fsi_mark = "exited" if fsi_exit else "absorbed"
-            fsi_col  = "#c8cdd8" if fsi_exit else "#6b7280"
-            vis_mark = "✓cher" if vis else "✗cher"
-            vis_col  = "#4ade80" if vis else "#6b7280"
-            vtx_str  = (f"({sx:.0f}, {sy:.0f}, {sz:.0f})"
-                        if np.all(np.isfinite(p["start"])) else "—")
-            tw_str   = f"{towall:.0f} cm" if np.isfinite(towall) else "—"
+    @staticmethod
+    def _rings_html(meta: dict) -> str:
+        if meta.get("n_rings") is None:
+            return ""
+        t = _Table()
+        dark = is_dark()
+        t.row("reco rings", str(meta["n_rings"]), "INFO")
+        for p in meta.get("primaries") or []:
+            pdg = int(p["pdg"])
+            t.row(p.get("label", "ring"), f"<span style='color:{particles.color_hex(pdg, dark)}'>"
+                  f"{particles.symbol(pdg)}</span> {p['energy']:.0f} MeV")
+        parents = meta.get("true_parents") or []
+        if parents:
+            t.head(f"<span style='color:{t.p['BRIGHT']}'>true particles (WCSim)</span>")
+            for p in parents:
+                ring = f"→ ring {p['ring']}" if p["ring"] is not None else "no ring"
+                t.row(f"track {p['track_id']}", f"{particles.symbol(p['pdg'])} {p['energy']:.0f} MeV · "
+                      f"{p['pe']:.0f} p.e. · {ring}")
+        return t.html()
 
-            def _r(label, val, col2="#c8cdd8"):
-                return (f"<tr>"
-                        f"<td style='color:#6b7280;padding:0 8px 2px 12px;white-space:nowrap'>{label}</td>"
-                        f"<td style='color:{col2};text-align:right;padding:0 0 2px 0'>{val}</td>"
-                        f"</tr>")
+    # ── PMT ───────────────────────────────────────────────────────────────────
 
-            rows = [
-                # ── fixed: PDG identity + rest mass ───────────────────────
-                (f"<tr><td colspan='2' style='padding:5px 0 1px 0;"
-                 f"border-top:1px solid #252a36'>"
-                 f"<span style='color:{col};font-weight:bold'>[{i+1}] {sym}</span>"
-                 f"  <span style='color:#6b7280;font-size:10px'>({pdg})</span>"
-                 f"  <span style='color:#6b7280'>m₀ = {mass:.1f} MeV</span>"
-                 f"</td></tr>"),
-                # ── event-dependent ────────────────────────────────────────
-                _r("KE", f"{ke:.0f} MeV"),
-            ]
-            if p_mag > 1e-6:
-                dir_str = (f"{px/p_mag:.2f}, {py/p_mag:.2f}, {pz/p_mag:.2f}")
-                rows.append(_r("|p|",
-                    f"{p_mag:.0f} MeV/c"
-                    f"  <span style='color:#6b7280;font-size:10px'>({dir_str})</span>"))
-            rows += [
-                _r("iflvc",
-                   f"{iflvc}  <span style='font-size:10px'>{fsi_mark}</span>", fsi_col),
-                _r("Cherenkov", vis_mark, vis_col),
-                _r("vtx",      f"{vtx_str} cm"),
-                _r("towall",   tw_str),
-            ]
-            if n_sec is not None:
-                rows.append(_r("secondaries", str(n_sec)))
-            row = "".join(rows)
-            parts.append(row)
-
-        return f"<table style='{_TABLE}'>" + "".join(parts) + "</table>"
-
-    def show_pmt_info(
-        self,
-        tube_id: int,
-        charge:  float,
-        time:    float,
-        pos_3d:  np.ndarray,
-        extra:   list | None = None,
-    ) -> None:
+    def show_pmt_info(self, row: int, charge: float, time: float, pos: np.ndarray,
+                      extra: Optional[list] = None) -> None:
+        self._pmt_args = (row, charge, time, pos, extra)
         t_str = f"{time:.2f} ns" if np.isfinite(time) else "—"
-        self._pmt_hdr.setText(f"  PMT #{tube_id}  ·  {charge:.2f} p.e.  ·  {t_str}")
-
-        x, y, z = pos_3d
-        r = float(np.sqrt(x**2 + y**2))
-        html = f"<table style='{_TABLE}'>"
-        html += _row("tube_id", str(tube_id),           C_CHARGE)
-        html += _row("charge",  f"{charge:.3f} p.e.",   C_CHARGE)
-        html += _row("time",    t_str,                   C_TIME)
-        html += _row("x",       f"{x:.1f} cm",          "#c8cdd8")
-        html += _row("y",       f"{y:.1f} cm",          "#c8cdd8")
-        html += _row("z",       f"{z:.1f} cm",          "#c8cdd8")
-        html += _row("R",       f"{r:.1f} cm",          "#c8cdd8")
-        for label, val in (extra or []):
-            html += _row(label, val, C_INFO)
-        html += "</table>"
-        self._pmt_body.setHtml(html)
-        self._pmt_section.setVisible(True)
+        self._sec_pmt.set_title(f"PMT #{row}  ·  {charge:.2f} p.e.  ·  {t_str}")
+        t = _Table()
+        t.row("tube_id (1-based)", str(row), "CHARGE")
+        t.row("charge", f"{charge:.3f} p.e.", "CHARGE")
+        t.row("time", t_str, "TIME")
+        for c, v in zip("xyz", pos):
+            t.row(c, f"{v:.1f} cm")
+        t.row("R", f"{np.hypot(pos[0], pos[1]):.1f} cm")
+        for label, val in extra or []:
+            t.row(label, val, "INFO")
+        self._pmt.setHtml(t.html())
+        self._sec_pmt.setVisible(True)
 
     def clear_pmt_info(self) -> None:
-        self._pmt_section.setVisible(False)
-        self._pmt_body.setHtml("")
+        self._pmt_args = None
+        self._sec_pmt.setVisible(False)
+        self._pmt.setHtml("")

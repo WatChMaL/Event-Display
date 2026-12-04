@@ -1,0 +1,2 @@
+[console_scripts]
+watchmal-display = watchmal_display.cli:main

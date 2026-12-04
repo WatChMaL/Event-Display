@@ -1,44 +1,34 @@
-"""
-Collapsible sections for the right-hand menu.
-
-``Collapsible(title, body)``: a header bar (title + a small −/+ button) above a body widget;
-clicking the button hides or shows the body, the header stays. The right menu stacks them
-(Display, Tools, Panels, Charge scale, Event info, Topology, Primaries, PMT).
-"""
+"""Small widgets of the right-hand menu: collapsible sections, toggle buttons, button grids."""
 
 from __future__ import annotations
 
-from PyQt6.QtWidgets import (
-    QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget,
-)
+from typing import Callable
 
-HEADER_QSS = ("color:#e8ecf4; font-weight:bold; font-size:12px; padding:6px 0 6px 8px;"
-              "background:#13161d;")
-BAR_QSS = "background:#13161d; border-bottom:1px solid #252a36;"
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import (QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+                             QToolButton, QVBoxLayout, QWidget)
 
 
 class Collapsible(QWidget):
-    """Header with a −/+ toggle above a body widget."""
+    """A header bar (title + −/+ button) above a body widget."""
 
-    def __init__(self, title: str, body: QWidget, expanded: bool = True,
-                 stretch: bool = False, parent=None) -> None:
+    def __init__(self, title: str, body: QWidget, expanded: bool = True, stretch: bool = False,
+                 parent=None) -> None:
         super().__init__(parent)
-        self.body = body
-        self.stretch = stretch
+        self.body, self.stretch = body, stretch
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         bar = QWidget()
-        bar.setStyleSheet(BAR_QSS)
+        bar.setObjectName("sectionBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         h = QHBoxLayout(bar)
         h.setContentsMargins(0, 0, 6, 0)
-        h.setSpacing(0)
         self.title = QLabel(title)
-        self.title.setStyleSheet(HEADER_QSS)
+        self.title.setObjectName("sectionTitle")
         self._btn = QToolButton()
         self._btn.setAutoRaise(True)
         self._btn.setFixedSize(20, 20)
-        self._btn.setStyleSheet("color:#9ca3af; font-weight:bold; border:none;")
         self._btn.clicked.connect(self.toggle)
         h.addWidget(self.title, 1)
         h.addWidget(self._btn)
@@ -52,8 +42,6 @@ class Collapsible(QWidget):
     def set_expanded(self, on: bool) -> None:
         self.body.setVisible(on)
         self._btn.setText("−" if on else "+")
-        self._btn.setToolTip("Collapse" if on else "Expand")
-        # a collapsed section must not take the vertical space its body would have had
         self.setSizePolicy(QSizePolicy.Policy.Preferred,
                            QSizePolicy.Policy.Expanding if (on and self.stretch)
                            else QSizePolicy.Policy.Maximum)
@@ -65,8 +53,28 @@ class Collapsible(QWidget):
         self.set_expanded(not self.body.isVisible())
 
 
+def toggle(text: str, slot: Callable | None = None, checked: bool = False, tip: str = "") -> QPushButton:
+    """A checkable button; the style sheet shows its state (no ✓/✗ text, no inline colour)."""
+    b = QPushButton(text)
+    b.setCheckable(True)
+    b.setChecked(checked)
+    if tip:
+        b.setToolTip(tip)
+    if slot is not None:
+        b.clicked.connect(lambda _=False: slot())
+    return b
+
+
+def button(text: str, slot: Callable | None = None, tip: str = "") -> QPushButton:
+    b = QPushButton(text)
+    if tip:
+        b.setToolTip(tip)
+    if slot is not None:
+        b.clicked.connect(lambda _=False: slot())
+    return b
+
+
 def button_grid(buttons: list, ncol: int = 3) -> QWidget:
-    """A small grid of buttons (the options of one menu section)."""
     w = QWidget()
     g = QGridLayout(w)
     g.setContentsMargins(6, 6, 6, 6)

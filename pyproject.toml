@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "watchmal-event-display"
+version = "0.1.0"
+description = "Event displays for water-Cherenkov detectors (SK, HK FD, WCTE): Qt viewer, multi-ring panels, plotly 3D and static matplotlib figures"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.22", "h5py>=3.0"]
+
+[project.optional-dependencies]
+gui = ["PyQt6>=6.4", "pyqtgraph>=0.13.3", "PyOpenGL>=3.1"]
+plotly = ["plotly>=5"]
+mpl = ["matplotlib>=3.5"]
+root = ["uproot>=5", "awkward>=2"]
+test = ["pytest>=7"]
+all = ["watchmal-event-display[gui,plotly,mpl,root,test]"]
+
+[project.scripts]
+watchmal-display = "watchmal_display.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]
+markers = [
+    "qt: needs PyQt6 + pyqtgraph (run offscreen with QT_QPA_PLATFORM=offscreen)",
+    "realdata: reads production files under WATCHMAL_DISPLAY_DATA (geometries: WATCHMAL_DISPLAY_GEOM); skipped when unset",
+]

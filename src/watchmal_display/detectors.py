@@ -5,7 +5,7 @@ Two things the display used to guess, and must not:
 **The tube_id base.** The HDF5 files of this project do not share one. Super-K hierarchical
 files are 0-based, ``[0, 11145]`` — a convention inherited from WatChMaL's ``hit_pmt`` and
 frozen by 101 GB of production — while HK FD and WCTE are 1-based, ``[1, n_pmt]``. Every
-geometry NPZ in ``/Users/erwan/work/geom/`` is 1-based. The old reader assumed 1-based
+geometry NPZ (SK, HK, WCTE) is 1-based. The old reader assumed 1-based
 unconditionally (``reader_hdf5.py`` masked on ``tube_ids >= 1``), so a Super-K file lost the
 hits of PMT 0 without a word and drew every other hit one PMT low: ~70 cm in the median, over
 10 m for the ~1.7 % of hits sitting on a barrel/cap boundary.
@@ -126,8 +126,15 @@ def resolve_tube_id_base(
     tube_id_arrays: Iterable[np.ndarray],
     n_pmt: int,
     cli_base: int | None = None,
+    convention: BaseDecision | None = None,
 ) -> BaseDecision:
-    """CLI flag, then tube_id_base, then the legacy format rung, then a scan, then an error."""
+    """CLI flag, then tube_id_base, then the legacy format rung, then the format's own
+    convention (``convention``, e.g. WatChMaL flat ``hit_pmt`` is 0-based), then a scan, then
+    an error.
+
+    A convention is still checked against the data: a 0-based convention with a tube_id equal
+    to n_pmt (or a 1-based one with a tube_id of 0) is a contradiction and raises.
+    """
     if cli_base is not None:
         if cli_base not in (0, 1):
             raise ValueError(f"--tube-id-base must be 0 or 1, got {cli_base!r}")
@@ -152,5 +159,21 @@ def resolve_tube_id_base(
         # WatChMaL's hit_pmt is 0-based. Measured on the pgun_ccan files: [0, 11145].
         return BaseDecision(0, "legacy format attribute",
                             'format="watchmal_flat" carries WatChMaL hit_pmt, 0-based')
+
+    if convention is not None:
+        lo, hi = None, None
+        for a in tube_id_arrays:
+            a = np.asarray(a)
+            if a.size:
+                lo = int(a.min()) if lo is None else min(lo, int(a.min()))
+                hi = int(a.max()) if hi is None else max(hi, int(a.max()))
+        if lo is not None:
+            top = n_pmt - 1 + convention.value
+            if lo < convention.value or hi > top:
+                raise ValueError(
+                    f"{convention.source} says base {convention.value}, but tube_ids span "
+                    f"[{lo}, {hi}], outside [{convention.value}, {top}]. Pass --tube-id-base "
+                    f"explicitly, or check the geometry.")
+        return convention
 
     return scan_tube_id_base(tube_id_arrays, n_pmt)

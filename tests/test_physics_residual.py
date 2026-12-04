@@ -14,19 +14,15 @@ asserts the direction of that inequality, and prints both spreads so the margin 
 rather than asserted.
 """
 
-import os
-import sys
-
 import h5py
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
 V_LIGHT_WATER = 22.37  # cm/ns, c/n with n = 1.34 (workspace convention)
 
-H5 = "/Users/erwan/work/mc_prods/sk_sukap_smoke/sk_sukap_e-_prompt.h5"
-GEO = "/Users/erwan/work/geom/sk_pmt_geom_dump_from_neut.npz"
+REL_H5 = "sk_sukap_smoke/sk_sukap_e-_prompt.h5"
+REL_GEO = "sk_pmt_geom_dump_from_neut.npz"
+pytestmark = pytest.mark.realdata
 N_EVENTS = 300
 
 
@@ -68,9 +64,8 @@ def _residual_iqr(h5_path, geo_path, base, n_events=N_EVENTS, per_event_t0=False
     return float(q75 - q25), r.size
 
 
-@pytest.mark.skipif(not (os.path.exists(H5) and os.path.exists(GEO)),
-                    reason="SK smoke data or geometry not available")
-def test_the_declared_base_gives_a_narrower_time_residual_than_the_wrong_one():
+def test_the_declared_base_gives_a_narrower_time_residual_than_the_wrong_one(real_paths):
+    H5, GEO = real_paths(REL_H5, REL_GEO)
     # The file declares tube_id_base = 0.
     with h5py.File(H5, "r") as h:
         assert int(h.attrs["tube_id_base"]) == 0
@@ -90,29 +85,16 @@ def test_the_declared_base_gives_a_narrower_time_residual_than_the_wrong_one():
         )
 
 
-@pytest.mark.skipif(not (os.path.exists(H5) and os.path.exists(GEO)),
-                    reason="SK smoke data or geometry not available")
-def test_reading_a_base_0_file_as_base_1_loses_the_hits_of_pmt_0():
+def test_reading_a_base_0_file_as_base_1_moves_the_hits(real_paths):
     # Not a silent loss any more: the reader counts and reports them.
-    sys.path.insert(0, os.path.dirname(os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__)))))
-    from event_display.geometry import SKGeometry
-    from event_display.reader_hdf5 import GhostHunterReader
+    from watchmal_display.geometry import Geometry
+    from watchmal_display.io.hierarchical import HierarchicalReader
 
-    geom = SKGeometry.load(GEO, verbose=False)
-    right = GhostHunterReader(H5, geom, tube_id_base=0)
-    wrong = GhostHunterReader(H5, geom, tube_id_base=1)
-    try:
-        # Every hit maps with the declared base.
-        assert all(right.load_event(i)["meta"]["n_out_of_geometry"] == 0 for i in range(20))
-        # With the wrong base, tube_id n_pmt-1 = 11145 maps to row 11146... still in range,
-        # so the loss shows up only on PMT 0; what always changes is the position.
-        n_moved = 0
-        for i in range(20):
-            a = right.load_event(i)["time"]
-            b = wrong.load_event(i)["time"]
-            n_moved += int((np.isfinite(a) != np.isfinite(b)).sum())
+    H5, GEO = real_paths(REL_H5, REL_GEO)
+    geom = Geometry.load(GEO, verbose=False)
+    with HierarchicalReader(H5, geom, tube_id_base=0, map_providers=[]) as right, \
+            HierarchicalReader(H5, geom, tube_id_base=1, map_providers=[]) as wrong:
+        assert all(right.load_event(i).meta["n_out_of_geometry"] == 0 for i in range(20))
+        n_moved = sum(int((np.isfinite(right.load_event(i).time)
+                           != np.isfinite(wrong.load_event(i).time)).sum()) for i in range(20))
         assert n_moved > 0, "the two bases gave the very same dense arrays, which cannot be"
-    finally:
-        right.close()
-        wrong.close()

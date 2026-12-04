@@ -5,15 +5,10 @@ Run from the repository root:  python -m pytest tests/ -v
 workspace convention.)
 """
 
-import os
-import sys
-
 import numpy as np
 import pytest
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
-from reduce import (  # noqa: E402
+from watchmal_display.reduce import (
     SK_TANK,
     Cylinder,
     cylinder_from_geometry,
@@ -99,16 +94,17 @@ def test_cylinder_is_parameterisable_for_another_detector():
     assert towall((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), hk) == pytest.approx(3296.5)
 
 
+@pytest.mark.realdata
 @pytest.mark.parametrize(
-    "npz,expected_r,expected_z_half",
-    [
-        ("/Users/erwan/work/geom/sk_pmt_geom_dump_from_neut.npz", 1690.0, 1810.0),
-        ("/Users/erwan/work/geom/hyperk_20inch_pmts.npz", 3243.0, 3296.5),
-    ],
+    "name,expected_r,expected_z_half",
+    [("sk_pmt_geom_dump_from_neut.npz", 1690.0, 1810.0), ("hyperk_20inch_pmts.npz", 3243.0, 3296.5)],
 )
-def test_cylinder_from_geometry_matches_the_npz(npz, expected_r, expected_z_half):
-    if not os.path.exists(npz):
-        pytest.skip(f"geometry not available: {npz}")
+def test_cylinder_from_geometry_matches_the_npz(name, expected_r, expected_z_half):
+    import os
+    geom_dir = os.environ.get("WATCHMAL_DISPLAY_GEOM")
+    if not geom_dir or not os.path.exists(os.path.join(geom_dir, name)):
+        pytest.skip("WATCHMAL_DISPLAY_GEOM not set or geometry missing")
+    npz = os.path.join(geom_dir, name)
     pos = np.load(npz, allow_pickle=False)["position"].astype(float)
     cyl = cylinder_from_geometry(pos)
     assert cyl.r == pytest.approx(expected_r, abs=0.1)

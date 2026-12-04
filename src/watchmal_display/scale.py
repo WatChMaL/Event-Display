@@ -1,14 +1,35 @@
-"""Colour-scale limits shared by the 2D and 3D views.
+"""What a view draws for one quantity, computed once and shared by every renderer.
 
-By default a scale spans each event's own values. A fixed charge maximum instead spans
-0 → max for every event, so that one colour means one charge across events.
+Before the merge the 2D and 3D widgets each carried their own copy of ``_pick``, ``_log``,
+``_limits`` and the colour computation. :func:`prepare` now does it once, without any GUI
+import: it returns a :class:`Drawn`, the per-PMT position on the colour map in [0, 1] (NaN for
+a PMT that is not drawn) plus the colour-bar limits and label. A renderer only maps ``norm``
+through its colour map.
+
+Quantities: ``"charge"``, ``"time"``, or ``"map:<name>"`` for an :class:`~watchmal_display.event.PmtMap`.
+
+By default a scale spans the event's own values. A fixed charge maximum spans 0 → max for every
+event, so that one colour means one charge across events. ``levels`` imposes the limits
+(displayed space), e.g. one scale shared by several panels, or kept during an animation.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 import numpy as np
+
+from .event import PmtMap
+
+
+@dataclass(frozen=True)
+class Drawn:
+    norm: np.ndarray     # (n_pmts,) in [0, 1], NaN = not drawn; order of geometry.tube_ids
+    lo: float            # colour-bar limits, displayed space
+    hi: float
+    label: str
+    diverging: bool = False
 
 
 def color_limits(values: np.ndarray, fixed_max: Optional[float],
@@ -42,63 +63,96 @@ def suggested_max(values: np.ndarray) -> float:
     return max(float(np.ceil(round(top * 10.0, 3))) / 10.0, 0.1)
 
 
-def attn_limits(values: np.ndarray, log: bool) -> tuple[float, float]:
-    """(lo, hi) in displayed space for CLS attention expressed as a ratio to uniform.
-
-    Robust range: the 1st-99th percentile of the hit PMTs (a handful of PMTs can carry tens of
-    times the uniform weight and would otherwise flatten the map); values outside are clipped.
-    Linear: [0, p99]. Log: log10 of [p1, p99] (1 = uniform maps to 0).
-    """
-    v = values[np.isfinite(values) & (values > 0)]
+def _ratio_limits(v: np.ndarray, log: bool) -> tuple[float, float]:
+    """Robust range of a positive quantity: 1st-99th percentile (log10 in log mode)."""
+    v = v[np.isfinite(v) & (v > 0)]
     if not v.size:
         return 0.0, 1.0
     p1, p99 = (float(x) for x in np.percentile(v, [1.0, 99.0]))
     lo, hi = (np.log10(p1), np.log10(p99)) if log else (0.0, p99)
-    if hi <= lo:
-        hi = lo + 1e-6
-    return float(lo), float(hi)
+    return float(lo), float(hi if hi > lo else lo + 1e-6)
 
 
-def attn_log(v: np.ndarray) -> np.ndarray:
-    """Displayed value of an attention ratio in log mode: log10, floored at 1e-6."""
-    return np.log10(np.maximum(v, 1e-6))
+def displayed(charge: np.ndarray, time: np.ndarray, tube_ids: np.ndarray, quantity: str,
+              log: bool = False, pmap: Optional[PmtMap] = None
+              ) -> tuple[np.ndarray, np.ndarray, str, str]:
+    """(values in displayed space, valid mask, colour-bar label, scale kind) per geometry PMT."""
+    q = charge[tube_ids].astype(np.float64)
+    if quantity == "charge":
+        valid = q > 0
+        v = np.log1p(np.maximum(q, 0.0)) if log else q
+        return v, valid, ("log(1+charge [p.e.])" if log else "charge [p.e.]"), "linear"
+    if quantity == "time":
+        t = time[tube_ids].astype(np.float64)
+        valid = np.isfinite(t) & (q > 0)
+        v = np.where(valid, t, np.nan)
+        if log:
+            v = np.log1p(np.maximum(v, 0.0))
+        return v, valid, ("log(1+time [ns])" if log else "time [ns]"), "linear"
+    if quantity.startswith("map:"):
+        if pmap is None:
+            raise KeyError(f"{quantity}: no such map in this event")
+        raw = pmap.values[tube_ids].astype(np.float64)
+        valid = np.isfinite(raw)
+        if pmap.hit_only:
+            valid &= q > 0
+        label = pmap.label
+        if pmap.scale == "ratio":
+            valid &= raw > 0
+            v = np.log10(np.maximum(raw, 1e-6)) if log else raw
+            label = f"log10({label})" if log else label
+        elif pmap.scale == "diverging":
+            v = np.sign(raw) * np.log10(1.0 + np.abs(raw)) if log else raw
+            label = f"sign·log10(1+|{label}|)" if log else label
+        else:
+            v = np.log1p(np.maximum(raw, 0.0)) if log else raw
+            label = f"log(1+{label})" if log else label
+        return v, valid, label, pmap.scale
+    raise ValueError(f"unknown quantity {quantity!r}")
 
 
-# ── fiTQun per-PMT maps (fq_pmtdump) ─────────────────────────────────────────────────────────
-# Display modes: fqmu (predicted charge), fqfish (Fisher information / mean) are positive and
-# scaled like the attention ratio; fqnll (-lnL of the PMT) is sequential, fqdnll (-lnL_mu +
-# lnL_e) diverging around 0. Every PMT fiTQun considers is drawn, hit or not.
-FQ_MODES = ("fqmu", "fqfish", "fqnll", "fqdnll")
-FQ_LABELS = {
-    "fqmu":   "fiTQun predicted charge μ (p.e.)",
-    "fqfish": "Fisher information / mean",
-    "fqnll":  "−ln L of the PMT",
-    "fqdnll": "−ln L(μ) + ln L(e)   (> 0: favours e)",
-}
-
-
-def fq_transform(v: np.ndarray, mode: str, log: bool) -> np.ndarray:
-    """Displayed value: log10 for positive maps, sign·log10(1+|v|) for -lnL maps."""
-    if not log:
-        return v
-    if mode in ("fqmu", "fqfish"):
-        return attn_log(v)
-    return np.sign(v) * np.log10(1.0 + np.abs(v))
-
-
-def fq_limits(values: np.ndarray, mode: str, log: bool) -> tuple[float, float]:
-    """(lo, hi) in displayed space: p1-p99 (positive maps as attention), ±p99 of |v| (diff)."""
-    v = values[np.isfinite(values)]
-    if mode in ("fqmu", "fqfish"):
-        return attn_limits(v, log)
-    if not v.size:
-        return -1.0, 1.0
-    t = fq_transform(v, mode, log)
-    if mode == "fqdnll":
-        hi = float(np.percentile(np.abs(t), 99.0))
+def limits(v: np.ndarray, valid: np.ndarray, kind: str, log: bool, quantity: str,
+           charge_max: Optional[float] = None, raw: Optional[np.ndarray] = None
+           ) -> tuple[float, float]:
+    """Colour-bar limits in displayed space for ``displayed()`` output."""
+    if quantity == "charge":
+        return color_limits(raw[valid] if raw is not None else np.expm1(v[valid]) if log
+                            else v[valid], charge_max, log)
+    if kind == "ratio":
+        return _ratio_limits(10 ** v[valid] if log else v[valid], log)
+    if kind == "diverging":
+        a = np.abs(v[valid])
+        hi = float(np.percentile(a, 99.0)) if a.size else 1.0
         hi = hi if hi > 0 else 1e-6
         return -hi, hi
-    lo, hi = (float(x) for x in np.percentile(t, [1.0, 99.0]))
-    if hi <= lo:
-        hi = lo + 1e-6
-    return lo, hi
+    w = v[valid]
+    if not w.size:
+        return 0.0, 1.0
+    lo, hi = float(w.min()), float(w.max())
+    return lo, hi if hi > lo else lo + 1e-6
+
+
+def prepare(charge: np.ndarray, time: np.ndarray, tube_ids: np.ndarray, quantity: str = "charge",
+            log: bool = False, charge_max: Optional[float] = None,
+            pmap: Optional[PmtMap] = None, levels: Optional[tuple[float, float]] = None) -> Drawn:
+    """Everything a renderer needs to colour the PMTs for one quantity."""
+    v, valid, label, kind = displayed(charge, time, tube_ids, quantity, log, pmap)
+    if levels is None:
+        raw = charge[tube_ids].astype(np.float64) if quantity == "charge" else None
+        lo, hi = limits(v, valid, kind, log, quantity, charge_max, raw)
+    else:
+        lo, hi = float(levels[0]), float(levels[1])
+        hi = hi if hi > lo else lo + 1e-6
+    norm = np.full(v.shape, np.nan)
+    norm[valid] = np.clip((v[valid] - lo) / (hi - lo), 0.0, 1.0)
+    return Drawn(norm=norm, lo=lo, hi=hi, label=label, diverging=kind == "diverging")
+
+
+def shared_levels(drawn_inputs: list[tuple[np.ndarray, np.ndarray]]) -> tuple[float, float]:
+    """One (lo, hi) over several panels, from their ``displayed()`` (values, valid) pairs."""
+    finite = [v[m] for v, m in drawn_inputs if m.any()]
+    if not finite:
+        return 0.0, 1.0
+    allv = np.concatenate(finite)
+    lo, hi = float(allv.min()), float(allv.max())
+    return lo, hi if hi > lo else lo + 1e-6
