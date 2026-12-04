@@ -89,5 +89,7 @@ def plot_event_3d(event: Event, geometry: Geometry, quantity: str = "charge",
                         surfacecolor=np.ones_like(z), colorscale=[[0, "lightgrey"], [1, "lightgrey"]],
                         showscale=False, opacity=0.2, name="tank", hoverinfo="skip")
     fig.update_layout(margin=dict(l=0, r=0, b=0, t=30 if title else 0), title=title,
-                      scene=dict(aspectmode="data"))
+                      scene=dict(aspectmode="data"),
+                      legend=dict(x=0.01, y=0.98, xanchor="left", yanchor="top",
+                                  bgcolor="rgba(255,255,255,0.6)"))   # clear of the colour bar
     return fig

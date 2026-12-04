@@ -9,6 +9,34 @@ Event displays for water-Cherenkov detectors (Super-K, Hyper-K FD, WCTE)
 | interactive 3D figure, truth + prediction overlay | notebooks | `watchmal_display.plotly3d.plot_event_3d` |
 | static 2D / 3D figures | papers, talks | `watchmal_display.mpl.plot_event_2d/3d`, `plot_event` |
 
+## Screenshots
+
+HK FD (19,746 PMTs). Single ring: event 26 of a WatChMaL flat file, a μ⁻ with E_tot = 887 MeV.
+Multi ring: event 0 of a segmented batch with its WCSim truth.
+
+**Single ring, 2D: the CNN input image** (`--mapping`), one pixel per PMT
+
+![single ring, 2D CNN projection](docs/images/single_ring_2d_cnn.png)
+
+**Single ring, 3D** (`W`), unhit PMTs hidden (`U`), true vertex and direction overlaid (`V`)
+
+![single ring, 3D view](docs/images/single_ring_3d.png)
+
+**Single ring, free panels** (`M`): one quantity per panel, here charge and hit time on the
+unrolled cylinder
+
+![single ring, charge and time panels](docs/images/single_ring_panels.png)
+
+**Single ring, plotly 3D for notebooks** (`plotly3d.plot_event_3d`, A. Atta): an interactive
+HTML figure; a prediction can be overlaid with `pred={"vertex": ..., "direction": ...}`
+
+![single ring, plotly 3D figure](docs/images/single_ring_plotly3d.png)
+
+**Multi ring, all panels** (`R`, view `1`): whole WCSim event, then each true particle above
+the reco ring matched to it, on one colour scale (log(1 + q))
+
+![multi ring, all panels](docs/images/multi_ring_all_panels.png)
+
 ## Install
 
 From the repository root, in the environment you will run it from (the `watchmal-display`
