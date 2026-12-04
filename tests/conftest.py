@@ -22,7 +22,7 @@ def require_qt():
         import PyQt6.QtGui  # noqa: F401
         import pyqtgraph  # noqa: F401
     except ImportError as exc:
-        pytest.skip(f"Qt stack not loadable here: {exc}")
+        pytest.skip(f"Qt stack not loadable here: {exc}", allow_module_level=True)
 
 
 R, H = 300.0, 600.0
