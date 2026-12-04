@@ -53,7 +53,8 @@ def plot_event_2d(pmt_data, data_coordinates, pmt_coordinates, fig_width=None, t
         ax.add_collection(PatchCollection(circles, facecolor="none", linewidths=scale, edgecolors=edge_color))
         pts = ax.scatter(data_coordinates[:, 0], data_coordinates[:, 1], c=data.ravel(),
                          s=7 * scale * scale, cmap=color_map, norm=color_norm)
-        lo, hi = pmt_coordinates.min(axis=0) - 1, pmt_coordinates.max(axis=0) + 1
+        pad = pmt_radius + 1                      # whole edge circles, not cut at their centres
+        lo, hi = pmt_coordinates.min(axis=0) - pad, pmt_coordinates.max(axis=0) + pad
         ax.set_xlim(lo[0], hi[0])
         ax.set_ylim(lo[1], hi[1])
         ax.xaxis.set_visible(False)

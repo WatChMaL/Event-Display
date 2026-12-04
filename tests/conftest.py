@@ -14,6 +14,17 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+def require_qt():
+    """Skip unless the Qt stack really loads. pytest.importorskip only skips a *missing*
+    module: on a headless node PyQt6 is often installed but fails to load a system library
+    (libxkbcommon, libEGL...), which must skip as well, with the reason shown."""
+    try:
+        import PyQt6.QtGui  # noqa: F401
+        import pyqtgraph  # noqa: F401
+    except ImportError as exc:
+        pytest.skip(f"Qt stack not loadable here: {exc}")
+
+
 R, H = 300.0, 600.0
 N_PMT = 60
 

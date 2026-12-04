@@ -63,7 +63,8 @@ def test_flat_direction_consistent(real_paths, hk_geom, capsys):
 
 @pytest.mark.qt
 def test_viewer_on_the_multi_ring_batch(real_paths, hk_geom):
-    pytest.importorskip("PyQt6")
+    from conftest import require_qt
+    require_qt()
     from PyQt6.QtWidgets import QApplication
 
     from watchmal_display.io.segmented import SegmentedReader

@@ -96,8 +96,8 @@ def test_maps():
 
 @pytest.fixture(scope="module")
 def app():
-    pytest.importorskip("PyQt6")
-    pytest.importorskip("pyqtgraph")
+    from conftest import require_qt
+    require_qt()
     from PyQt6.QtWidgets import QApplication
     return QApplication.instance() or QApplication(sys.argv[:1])
 

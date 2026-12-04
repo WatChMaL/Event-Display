@@ -2,8 +2,9 @@
 
 import pytest
 
-pytest.importorskip("PyQt6")
-pytest.importorskip("pyqtgraph")
+from conftest import require_qt
+
+require_qt()
 
 pytestmark = pytest.mark.qt
 
