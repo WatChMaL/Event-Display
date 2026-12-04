@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QFrame, QLabel, QSplitter, QTextEdit, QVBoxLayout, QWidget,
 )
 
+from .side_panel import Collapsible
 from .theme import C_CHARGE, C_EVENT, C_INFO, C_TIME, neut_mode_name, pdg_color_hex, pdg_sym
 
 _TABLE = "width:100%;border-collapse:collapse;"
@@ -60,7 +61,6 @@ def _section(title: str) -> tuple[QWidget, QTextEdit]:
     lay = QVBoxLayout(w)
     lay.setContentsMargins(0, 0, 0, 0)
     lay.setSpacing(0)
-    lay.addWidget(_section_label(title))
     box = _text_box()
     lay.addWidget(box)
     return w, box
@@ -74,38 +74,22 @@ class InfoPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        self._splitter = QSplitter(Qt.Orientation.Vertical)
-        self._splitter.setHandleWidth(4)
-        self._splitter.setStyleSheet(
-            "QSplitter::handle { background:#252a36; }"
-            "QSplitter::handle:hover { background:#38bdf8; }"
-        )
-
         event_w,    self._event_box    = _section("Event Info")
         topo_w,     self._topo_box     = _section("Topology")
         particle_w, self._particle_box = _section("Primaries")
-
-        for w in (event_w, topo_w, particle_w):
-            self._splitter.addWidget(w)
+        # Collapsible sections (−/+ in each header); the text boxes share the height.
+        self.sections = [Collapsible(t, w, stretch=True)
+                         for t, w in (("Event Info", event_w), ("Topology", topo_w),
+                                      ("Primaries", particle_w))]
+        for c in self.sections:
+            root.addWidget(c, 1)
 
         # ── PMT section (hidden until a PMT is clicked) ───────────────────────
-        self._pmt_section = QWidget()
-        self._pmt_section.setVisible(False)
-        pmt_lay = QVBoxLayout(self._pmt_section)
-        pmt_lay.setContentsMargins(0, 0, 0, 0)
-        pmt_lay.setSpacing(0)
-        self._pmt_hdr = QLabel()
-        self._pmt_hdr.setStyleSheet(
-            "color:#e8ecf4; font-weight:bold; font-size:12px;"
-            "padding:6px 0 6px 8px; background:#13161d;"
-            "border-bottom:1px solid #252a36;")
-        pmt_lay.addWidget(self._pmt_hdr)
         self._pmt_body = _text_box()
-        pmt_lay.addWidget(self._pmt_body)
-        self._splitter.addWidget(self._pmt_section)
-
-        self._splitter.setSizes([180, 120, 260, 160])
-        root.addWidget(self._splitter, 1)
+        self._pmt_section = Collapsible("PMT", self._pmt_body, stretch=True)
+        self._pmt_hdr = self._pmt_section.title
+        self._pmt_section.setVisible(False)
+        root.addWidget(self._pmt_section, 1)
 
     # ── public API ─────────────────────────────────────────────────────────────
 
@@ -128,6 +112,11 @@ class InfoPanel(QWidget):
         # ── Event Info ──────────────────────────────────────────────────────
         html = f"<table style='{_TABLE}'>"
         html += _row("event #",   str(event_idx),                C_EVENT)
+        role = meta.get("selection_role")
+        if role:
+            kin = meta.get("selection_kin", "")
+            html += _row(f"selected on {kin}" if kin else "selected as",
+                         role.replace("+", ", ").replace("_", " "), "#f59e0b")
         html += _row("hit PMTs",  f"{nhit:,} / {n_total_pmts:,}", C_CHARGE)
         html += _row("digi hits", f"{ndigi:,}",                   C_CHARGE)
         if np.isfinite(nu_energy):
@@ -192,6 +181,33 @@ class InfoPanel(QWidget):
             html2 += _row("vertex",    fmt3(vertex),    "#c8cdd8")
             html2 += _row("direction", fmt_dir(direc),  "#c8cdd8")
             html2 += _row("stop",      fmt3(stop),      "#c8cdd8")
+            vp = meta.get("vat_pred") or {}
+            if vp:
+                p_true = meta.get("momentum", float("nan"))
+                if "p" in vp:
+                    dp = (vp["p"][0] - p_true) / p_true * 100 if np.isfinite(p_true) else float("nan")
+                    html2 += _row("p true", f"{p_true:.1f} MeV/c", "#c8cdd8")
+                    html2 += _row("VaT p", f"{vp['p'][0]:.1f} MeV/c  ({dp:+.1f} %)", C_INFO)
+                if "dir" in vp:
+                    d = vp["dir"] / np.linalg.norm(vp["dir"])
+                    ang = np.degrees(np.arccos(np.clip(np.dot(d, direc / np.linalg.norm(direc)), -1, 1)))
+                    html2 += _row("VaT dir", f"{fmt_dir(d)}  ({ang:.2f}°)", C_INFO)
+                if "vtx" in vp:
+                    html2 += _row("VaT vertex", f"{fmt3(vp['vtx'])}  "
+                                  f"({np.linalg.norm(vp['vtx'] - vertex):.1f} cm)", C_INFO)
+            fq = meta.get("fq_fit")
+            if fq:
+                # fiTQun 1R fit dumped for the per-PMT maps (no in-gate, no total-charge term)
+                p_true = meta.get("momentum", float("nan"))
+                dp = (fq["p"] - p_true) / p_true * 100 if np.isfinite(p_true) else float("nan")
+                ang = np.degrees(np.arccos(np.clip(np.dot(fq["dir"], direc / np.linalg.norm(direc)), -1, 1)))
+                h = "e" if fq["hyp"] == "e" else "μ"
+                html2 += _row(f"fq 1R{h} p", f"{fq['p']:.1f} MeV/c  ({dp:+.1f} %)", "#f59e0b")
+                html2 += _row(f"fq 1R{h} dir", f"{fmt_dir(fq['dir'])}  ({ang:.2f}°)", "#f59e0b")
+                html2 += _row(f"fq 1R{h} vertex", f"{fmt3(fq['vtx'])}  "
+                              f"({np.linalg.norm(fq['vtx'] - vertex):.1f} cm)", "#f59e0b")
+                if "nll_mu" in fq:
+                    html2 += _row("fq −lnL μ − e", f"{fq['nll_mu'] - fq['nll_e']:+.1f}", "#f59e0b")
             html2 += "</table>"
             self._particle_box.setHtml(html2)
 
@@ -264,6 +280,7 @@ class InfoPanel(QWidget):
         charge:  float,
         time:    float,
         pos_3d:  np.ndarray,
+        extra:   list | None = None,
     ) -> None:
         t_str = f"{time:.2f} ns" if np.isfinite(time) else "—"
         self._pmt_hdr.setText(f"  PMT #{tube_id}  ·  {charge:.2f} p.e.  ·  {t_str}")
@@ -278,6 +295,8 @@ class InfoPanel(QWidget):
         html += _row("y",       f"{y:.1f} cm",          "#c8cdd8")
         html += _row("z",       f"{z:.1f} cm",          "#c8cdd8")
         html += _row("R",       f"{r:.1f} cm",          "#c8cdd8")
+        for label, val in (extra or []):
+            html += _row(label, val, C_INFO)
         html += "</table>"
         self._pmt_body.setHtml(html)
         self._pmt_section.setVisible(True)

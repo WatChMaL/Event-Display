@@ -36,7 +36,7 @@ from .geometry import SKGeometry
 from .main_window import MainWindow
 from .reader import SKDETSIMReader
 from .reader_hdf5 import GhostHunterReader
-from .theme import _DARK, make_qss
+from .theme import _DARK, install_theming, make_qss
 
 # Per-format default geometry. SKDETSIM mirrors the historical repo-relative path;
 # GhostHunter defaults to the SK PMT dump in the sibling geom/ directory.
@@ -106,6 +106,7 @@ def main() -> None:
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyleSheet(make_qss(_DARK))
+    install_theming()   # inline style sheets / HTML follow the light / dark toggle
 
     win = MainWindow(reader)
     win.resize(1400, 820)

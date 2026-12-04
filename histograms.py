@@ -14,7 +14,7 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtWidgets import QHBoxLayout, QWidget
 
-from .theme import _DARK, _LIGHT, C_CHARGE, C_TIME
+from .theme import _DARK, _LIGHT, C_CHARGE, C_TIME, remap
 
 _NBINS = 60
 
@@ -108,3 +108,6 @@ class HistogramPanel(QWidget):
                 a = pi.getAxis(ax)
                 a.setPen(axis)
                 a.setTextPen(axis)
+        # set_dark() has switched the palette before this call: remap() gives the shade
+        self._q_curve.setPen(pg.mkPen(remap(C_CHARGE), width=1))
+        self._t_curve.setPen(pg.mkPen(remap(C_TIME), width=1))

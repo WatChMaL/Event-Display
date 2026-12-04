@@ -17,23 +17,17 @@ import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 
 from .geometry import SKGeometry
-from .theme import _DARK, pdg_color
+from .scale import color_limits, attn_limits, attn_log, FQ_MODES, fq_limits, fq_transform
+from .theme import _DARK, _LIGHT, PLOT, colormap, pdg_color
 
-_CMAP = pg.colormap.get("viridis")
+_CMAP_DIV = pg.colormap.get("CET-D1")
 
-# RGBA float (0-1) constants
-_DIM_COLOR  = np.array([0.11, 0.11, 0.14, 0.40], dtype=np.float32)  # dim non-hit
-_GREY_COLOR = np.array([0.24, 0.24, 0.28, 0.24], dtype=np.float32)  # animation unseen
-
-
-def _build_cylinder_wireframe(radius: float, z_min: float, z_max: float,
+def _build_cylinder_wireframe(radius: float, z_min: float, z_max: float, col: tuple,
                                n_seg: int = 64) -> list[gl.GLLinePlotItem]:
     """Return GLLinePlotItems for top ring, bottom ring, and vertical staves."""
     theta = np.linspace(0, 2 * np.pi, n_seg + 1)
     xs = radius * np.cos(theta)
     ys = radius * np.sin(theta)
-
-    col = (0.42, 0.42, 0.52, 0.55)
 
     top = gl.GLLinePlotItem(
         pos=np.column_stack([xs, ys, np.full(n_seg + 1, z_max)]),
@@ -66,16 +60,48 @@ class EventDisplay3DWidget(gl.GLViewWidget):
 
         self._geom:      Optional[SKGeometry] = None
         self._log_scale: bool = False
+        self._charge_max: Optional[float] = None
+        self._show_unhit = True     # False: unhit PMTs fully transparent
+        self._cmap_name = "viridis" # sequential map (pyqtgraph name); fq Δ keeps _CMAP_DIV
+        self._set_palette(True)
 
     # ── theme ─────────────────────────────────────────────────────────────────
 
     def set_theme(self, dark: bool) -> None:
-        self.setBackgroundColor(pg.mkColor(_DARK["BG"] if dark else "#f1f5f9"))
+        """Background, wireframe, unlit PMTs and blending; hit PMTs follow on the next set_event."""
+        self._set_palette(dark)
+        self.setBackgroundColor(pg.mkColor((_DARK if dark else _LIGHT)["BG"]))
+        for w in self._wire:
+            w.setData(color=self._pal["WIRE"])
+        if self._scatter is not None:
+            self._scatter.setGLOptions(self._pal["GL_BLEND"])
+            self._scatter.setData(color=np.tile(self._dim, (self._scatter.pos.shape[0], 1)))
+
+    def _set_palette(self, dark: bool) -> None:
+        self._dark = dark
+        self._pal  = PLOT[dark]
+        self._dim  = np.array(self._pal["DIM3D"],  dtype=np.float32)   # dim non-hit
+        self._grey = np.array(self._pal["GREY3D"], dtype=np.float32)   # animation unseen
+        if not self._show_unhit:
+            self._dim[3] = self._grey[3] = 0.0
+
+    def set_colormap(self, name: str) -> None:
+        """Sequential colour map (pyqtgraph name); takes effect on the next set_event."""
+        self._cmap_name = name
+
+    def set_unhit_visible(self, on: bool) -> None:
+        """Show / hide the PMTs without a hit; takes effect on the next set_event."""
+        self._show_unhit = on
+        self._set_palette(self._dark)
 
     # ── log scale ─────────────────────────────────────────────────────────────
 
     def set_log_scale(self, on: bool) -> None:
         self._log_scale = on
+
+    def set_charge_max(self, vmax: Optional[float]) -> None:
+        """Fix the charge scale to 0 → vmax (None: each event's own range)."""
+        self._charge_max = vmax
 
     # ── geometry setup ────────────────────────────────────────────────────────
 
@@ -102,15 +128,17 @@ class EventDisplay3DWidget(gl.GLViewWidget):
         self._pri_items = []
 
         # Cylinder wireframe
-        for item in _build_cylinder_wireframe(geom.radius, geom.z_min, geom.z_max):
+        for item in _build_cylinder_wireframe(geom.radius, geom.z_min, geom.z_max,
+                                              self._pal["WIRE"]):
             self.addItem(item)
             self._wire.append(item)
 
         # Scatter — all valid PMTs, initially dim
         pos = geom.positions[geom.tube_ids].astype(np.float32)
         n   = pos.shape[0]
-        color = np.tile(_DIM_COLOR, (n, 1))
-        self._scatter = gl.GLScatterPlotItem(pos=pos, color=color, size=4, pxMode=True)
+        color = np.tile(self._dim, (n, 1))
+        self._scatter = gl.GLScatterPlotItem(pos=pos, color=color, size=4, pxMode=True,
+                                             glOptions=self._pal["GL_BLEND"])
         self.addItem(self._scatter)
 
         # Camera
@@ -141,7 +169,7 @@ class EventDisplay3DWidget(gl.GLViewWidget):
         self._vertex_item = gl.GLScatterPlotItem(
             pos=np.array([[vx, vy, vz]], dtype=np.float32),
             color=np.array([[0.98, 0.57, 0.24, 0.90]], dtype=np.float32),
-            size=14, pxMode=True,
+            size=14, pxMode=True, glOptions=self._pal["GL_BLEND"],
         )
         self.addItem(self._vertex_item)
 
@@ -220,7 +248,8 @@ class EventDisplay3DWidget(gl.GLViewWidget):
         if self._scatter is None or self._geom is None:
             return
         values, valid = self._pick(charge, time, mode)
-        self._scatter.setData(color=self._make_rgba(values, valid))
+        lo, hi = self._limits(values[valid], mode)
+        self._scatter.setData(color=self._make_rgba(values, valid, lo, hi))
 
     # ── time-cursor render (animation) ────────────────────────────────────────
 
@@ -238,13 +267,28 @@ class EventDisplay3DWidget(gl.GLViewWidget):
         values, valid = self._pick(charge, time, mode)
         ids = self._geom.tube_ids
         seen = valid & np.isfinite(time[ids]) & (time[ids] <= t_cursor)
-        self._scatter.setData(color=self._make_rgba_range(values, seen, vmin, vmax))
+        raw = (np.array([vmin, vmax]) if vmin is not None and vmax is not None
+               else values[seen])
+        if mode == "attn" and vmin is not None and vmax is not None:
+            # p1 / p99 of the event's attention ratio, fixed for the whole animation
+            lo, hi = ((float(attn_log(np.array(vmin))), float(attn_log(np.array(vmax))))
+                      if self._log_scale else (0.0, float(vmax)))
+        else:
+            lo, hi = self._limits(raw, mode)
+        self._scatter.setData(color=self._make_rgba_range(values, seen, lo, hi))
 
     # ── internals ─────────────────────────────────────────────────────────────
 
     def _pick(self, charge: np.ndarray, time: np.ndarray, mode: str):
         ids = self._geom.tube_ids
-        if mode == "charge":
+        self._mode = mode
+        if mode == "attn":                       # `charge` carries the attention ratio
+            v     = charge[ids].astype(np.float32)
+            valid = v > 0
+        elif mode in FQ_MODES:                   # fiTQun map: every PMT fiTQun considers
+            v     = charge[ids].astype(np.float32)
+            valid = np.isfinite(v)
+        elif mode == "charge":
             v     = charge[ids].astype(np.float32)
             valid = v > 0
         else:
@@ -253,42 +297,34 @@ class EventDisplay3DWidget(gl.GLViewWidget):
         return v, valid
 
     def _log(self, v: np.ndarray) -> np.ndarray:
+        if self._mode == "attn":
+            return attn_log(v) if self._log_scale else v
+        if self._mode in FQ_MODES:
+            return fq_transform(v, self._mode, self._log_scale)
         return np.log1p(np.maximum(v, 0.0)) if self._log_scale else v
 
-    def _log_s(self, x: float) -> float:
-        return float(np.log1p(max(x, 0.0))) if self._log_scale else float(x)
+    def _limits(self, raw: np.ndarray, mode: str) -> tuple[float, float]:
+        if mode == "attn":
+            return attn_limits(raw, self._log_scale)
+        if mode in FQ_MODES:
+            return fq_limits(raw, mode, self._log_scale)
+        fixed = self._charge_max if mode == "charge" else None
+        return color_limits(raw, fixed, self._log_scale)
 
-    def _make_rgba(self, values: np.ndarray, valid: np.ndarray) -> np.ndarray:
-        n   = values.size
-        out = np.tile(_DIM_COLOR, (n, 1))
+    def _make_rgba(
+        self, values: np.ndarray, valid: np.ndarray, lo: float, hi: float,
+        unlit: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """One RGBA per PMT; (lo, hi) are in displayed space, values outside are clipped."""
+        out = np.tile(self._dim if unlit is None else unlit, (values.size, 1))
         if not valid.any():
             return out
-        v    = self._log(values[valid])
-        vmin, vmax = float(v.min()), float(v.max())
-        if vmax <= vmin:
-            vmax = vmin + 1e-6
-        norm   = (v - vmin) / (vmax - vmin)
-        colors = _CMAP.map(norm, mode="float")   # (k, 4) float64
+        norm   = np.clip((self._log(values[valid]) - lo) / (hi - lo), 0.0, 1.0)
+        colors = (_CMAP_DIV if self._mode == "fqdnll" else colormap(self._cmap_name)).map(norm, mode="float")   # (k, 4) float64
         out[valid] = colors.astype(np.float32)
         return out
 
     def _make_rgba_range(
-        self,
-        values: np.ndarray,
-        seen:   np.ndarray,
-        vmin:   Optional[float],
-        vmax:   Optional[float],
+        self, values: np.ndarray, seen: np.ndarray, lo: float, hi: float
     ) -> np.ndarray:
-        n   = values.size
-        out = np.tile(_GREY_COLOR, (n, 1))
-        if not seen.any():
-            return out
-        v  = self._log(values[seen])
-        lo = self._log_s(vmin) if vmin is not None else float(v.min())
-        hi = self._log_s(vmax) if vmax is not None else float(v.max())
-        if hi <= lo:
-            hi = lo + 1e-6
-        norm   = np.clip((v - lo) / (hi - lo), 0.0, 1.0)
-        colors = _CMAP.map(norm, mode="float")
-        out[seen] = colors.astype(np.float32)
-        return out
+        return self._make_rgba(values, seen, lo, hi, unlit=self._grey)

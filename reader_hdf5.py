@@ -97,6 +97,27 @@ class GhostHunterReader:
                 )
 
             self._keys = set(self._file[self._event_names[0]].keys())
+            # VaT networks whose CLS attention is stored (vat_<task>_attn), in a fixed order.
+            found = {k[len("vat_"):-len("_attn")] for k in self._keys
+                     if k.startswith("vat_") and k.endswith("_attn")}
+            order = ["p", "dir", "vtx"]
+            self.attn_tasks = [t for t in order if t in found] + sorted(found - set(order))
+            # VaT predictions stored without attention maps (e.g. the best / worst event DBs)
+            found_p = {k[len("vat_"):-len("_pred")] for k in self._keys
+                       if k.startswith("vat_") and k.endswith("_pred")}
+            self.pred_tasks = [t for t in order if t in found_p] + sorted(found_p - set(order))
+            if self.attn_tasks:
+                n_layers = self._file[self._event_names[0]][f"vat_{self.attn_tasks[0]}_attn"].shape[0]
+                self.attn_n_layers = int(n_layers)
+                print(f"[reader_hdf5] VaT CLS attention found for {self.attn_tasks} "
+                      f"({n_layers} layers); models: {_text(self._file.attrs.get('vat_models', '?'))}")
+            else:
+                self.attn_n_layers = 0
+            # fiTQun per-PMT -lnL maps (sk4_fq_mc_data/fq_pmtdump/attach_fqpd.py)
+            self.fq_available = {"fq_hit", "fq_e_nlq", "fq_mu_nlq"} <= self._keys
+            if self.fq_available:
+                print(f"[reader_hdf5] fiTQun per-PMT maps found: "
+                      f"{_text(self._file.attrs.get('fq_pmtdump', '?'))}")
             self._reduce_multihit = reduce_multihit
 
             # Resolve the tube_id base: CLI flag, then the tube_id_base attribute, then the
@@ -174,6 +195,26 @@ class GhostHunterReader:
         charge_dense[rows_k] = charges_k
         time_dense[rows_k]   = times_k
 
+        # VaT CLS attention (written by ghost_hunter/gh_scripts/vat_attention_display.py):
+        # vat_<task>_attn is [n_layers, n_heads, n_hits] in the file's hit order, summing to 1
+        # over the hits. Shown per PMT as the head-averaged weight relative to uniform
+        # (1 = 1/n_hits); a PMT hit several times gets the SUM of its tokens' weights.
+        attn: dict[str, np.ndarray] = {}
+        preds: dict[str, np.ndarray] = {}
+        for task in self.attn_tasks:
+            a = np.asarray(g[f"vat_{task}_attn"][:], dtype=np.float64)    # [L, H, n_hits]
+            if a.shape[-1] != tube_ids.size:
+                raise ValueError(f"event {idx}: vat_{task}_attn has {a.shape[-1]} hits, "
+                                 f"tube_ids {tube_ids.size}")
+            ratio = a.mean(axis=1) * a.shape[-1]                            # [L, n_hits]
+            dense = np.zeros((ratio.shape[0], N), dtype=np.float32)
+            for layer in range(ratio.shape[0]):
+                np.add.at(dense[layer], rows[mask], ratio[layer][mask])
+            attn[task] = dense
+        for task in self.pred_tasks:
+            if f"vat_{task}_pred" in g:
+                preds[task] = np.asarray(g[f"vat_{task}_pred"][:], dtype=np.float64)
+
         meta: dict[str, Any] = {
             "event_idx":    idx,
             "energy":       self._scalar(g, "energy", alt="primary_initial_energy"),
@@ -186,8 +227,9 @@ class GhostHunterReader:
             "n_digi_hits":  int(self._scalar(g, "n_digi_hits", default=tube_ids.size)),
             "trigger_time": self._scalar(g, "trigger_time", alt="t0"),
             "event_type":   int(self._scalar(g, "event_type", default=-1)),
+            # rank-0 fq prompt bases carry the PDG in event_type only (11 = e-, 13 = mu-)
             "particle_pdg": int(self._scalar(g, "particle_pdg", alt="primary_pdg",
-                                             default=0)),
+                                             default=self._scalar(g, "event_type", default=0))),
             "vertex":    self._vec3(g, ("vertex_x", "vertex_y", "vertex_z"),
                                     alt=("primary_vertex_x", "primary_vertex_y",
                                          "primary_vertex_z")),
@@ -202,7 +244,61 @@ class GhostHunterReader:
                                         "particle_stop_z")),
         }
 
-        return {"charge": charge_dense, "time": time_dense, "meta": meta}
+        meta["vat_pred"] = preds
+        meta["momentum"] = self._scalar(g, "momentum")
+        fq = self._load_fq(g, N, meta) if self.fq_available else {}
+        if not self.fq_available and {"fq1r_p", "fq1r_dir", "fq1r_vtx"} <= set(g.keys()):
+            # official fiTQun 1R values only (no per-PMT maps): reconstructed p, direction, vertex
+            d = np.asarray(g["fq1r_dir"][:], float)
+            meta["fq_fit"] = {"hyp": "e" if abs(meta.get("particle_pdg", 11)) == 11 else "mu",
+                              "p": float(np.ravel(g["fq1r_p"][()])[0]), "dir": d / np.linalg.norm(d),
+                              "vtx": np.asarray(g["fq1r_vtx"][:], float)}
+        if "selection_role" in g:
+            meta["selection_role"] = _text(g["selection_role"][()])
+            meta["selection_kin"] = _text(g["selection_kin"][()]) if "selection_kin" in g else ""
+        return {"charge": charge_dense, "time": time_dense, "meta": meta, "attn": attn, "fq": fq}
+
+    def _load_fq(self, g, N: int, meta: dict) -> dict[str, np.ndarray]:
+        """fiTQun 1R maps over EVERY PMT fiTQun considers (hit or not), dense by geometry row.
+
+        fiTQun index i = the file's tube_id convention (cable - 1). PMTs fiTQun ignores
+        (flgHit = -1: missing, bad channel, hit in the microsecond before the window) are NaN.
+        Keys: mu (predicted charge), nll_e / nll_mu (-lnL of the PMT, charge + time),
+        dnll (= nll_mu - nll_e, > 0 favours e), fish_p / fish_dir / fish_vtx (Fisher
+        information of the PMT on p, direction, vertex, divided by its mean over the PMTs).
+        The predicted charge and the Fisher maps use the hypothesis of the true particle.
+        """
+        hyp = "e" if abs(meta.get("particle_pdg", 11)) == 11 else "mu"
+        hit = g["fq_hit"][:]
+        idx = np.arange(hit.size)
+        rows = idx + (1 - self._base)
+        ok = (rows >= 1) & (rows <= N - 1) & (hit >= 0)
+        rows = rows[ok]
+
+        def dense(v: np.ndarray) -> np.ndarray:
+            out = np.full(N, np.nan, dtype=np.float32)
+            out[rows] = np.asarray(v, dtype=np.float64)[ok]
+            return out
+
+        nll = {h: g[f"fq_{h}_nlq"][:].astype(np.float64) + g[f"fq_{h}_nlt"][:] for h in ("e", "mu")}
+        grad = g[f"fq_{hyp}_grad"][:].astype(np.float64)              # d/d(x,y,z,t,th,ph,p)
+        X = g[f"fq_{hyp}_X"][:]
+        sin_t = max(abs(np.sin(X[4])), 1e-6)
+        fish = {"p": grad[6] ** 2,
+                "dir": grad[4] ** 2 + (grad[5] / sin_t) ** 2,
+                "vtx": grad[0] ** 2 + grad[1] ** 2 + grad[2] ** 2}
+        out = {"mu": dense(g[f"fq_{hyp}_mu"][:]),
+               "nll_e": dense(nll["e"]), "nll_mu": dense(nll["mu"]),
+               "dnll": dense(nll["mu"] - nll["e"])}
+        for k, f in fish.items():
+            m = f[ok].mean()
+            out[f"fish_{k}"] = dense(f / m if m > 0 else f)
+        # fiTQun fit of the true hypothesis, for the info panel
+        Xe = {h: g[f"fq_{h}_X"] for h in ("e", "mu")}
+        d = np.array([np.sin(X[4]) * np.cos(X[5]), np.sin(X[4]) * np.sin(X[5]), np.cos(X[4])])
+        meta["fq_fit"] = {"hyp": hyp, "p": float(X[6]), "dir": d, "vtx": np.asarray(X[:3], float),
+                          "nll_e": float(Xe["e"].attrs["nll"]), "nll_mu": float(Xe["mu"].attrs["nll"])}
+        return out
 
     # ── helpers ───────────────────────────────────────────────────────────────
 

@@ -18,22 +18,27 @@ from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QPen
 
 from .geometry import SKGeometry
-from .theme import _DARK, pdg_color
+from .scale import color_limits, attn_limits, attn_log, FQ_LABELS, FQ_MODES, fq_limits, fq_transform
+from .theme import _DARK, _LIGHT, PLOT, colormap, pdg_color
 
 pg.setConfigOptions(antialias=True, useOpenGL=True, background="k", foreground="w")
 
-_NOHIT_BRUSH = QBrush(QColor(28, 28, 36, 100))   # dim for non-hit PMTs
-_GREY_BRUSH  = QBrush(QColor(60, 60, 70, 60))    # during animation: not yet hit
-_CMAP        = pg.colormap.get("viridis")
+_CMAP_DIV    = pg.colormap.get("CET-D1")      # diverging, fiTQun -lnL(mu) - (-lnL(e))
 
 
 class EventDisplayWidget(pg.GraphicsLayoutWidget):
 
     pmtClicked = pyqtSignal(int)   # tube_id, or -1 for background
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, compact: bool = False):
+        """compact=True (side-by-side panels): a short title on top, then a horizontal colour
+        bar, then the plot -- no colour bar on the right."""
         super().__init__(parent)
-        self._plot: pg.PlotItem = self.addPlot(row=0, col=0)
+        self._compact = compact
+        self._title: Optional[pg.LabelItem] = None
+        if compact:
+            self._title = self.addLabel("", row=0, col=0, size="11pt")
+        self._plot: pg.PlotItem = self.addPlot(row=2 if compact else 0, col=0)
         self._plot.setAspectLocked(True)
         self._plot.showAxis("bottom", True)
         self._plot.showAxis("left", True)
@@ -54,20 +59,84 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         self._selected_item: Optional[pg.ScatterPlotItem] = None
 
         self._log_scale = False
+        self._mode = "charge"   # last mode drawn; 'attn' switches the log/limits
+        self._charge_max: Optional[float] = None
         self._scatter_hit = False   # flag: last click landed on a scatter point
+        self._det_items: list = []  # barrel rectangle + cap disks
+        self._dark = True
+        self._show_unhit = True     # False: unhit PMTs fully transparent
+        self._cmap_name = "viridis" # sequential map (pyqtgraph name); fq Δ keeps _CMAP_DIV
+        self._apply_palette()
 
     # ── theme ─────────────────────────────────────────────────────────────────
 
     def set_theme(self, dark: bool) -> None:
-        p = _DARK if dark else dict(BG="#f1f5f9")
-        self.setBackground(pg.mkColor(p["BG"]))
+        """Background, detector outline/fill, unlit PMTs, axes, colour bar and title.
+        The hit PMTs are recoloured by the next set_event (the main window re-renders)."""
+        self._dark = dark
+        self._apply_palette()
+        self.setBackground(pg.mkColor((_DARK if dark else _LIGHT)["BG"]))
+        if self._title is not None:
+            self._title.setText(self._title.text, size="11pt", color=self._title_color)
+        for item in self._det_items:
+            item.setPen(self._det_pen)
+            item.setBrush(self._det_brush)
+        self._style_axes(self._plot.getAxis("bottom"), self._plot.getAxis("left"),
+                         *(self._cbar_axes() if self._cbar is not None else []))
+        if self._selected_item is not None:
+            self._selected_item.setPen(pg.mkPen(color=self._pal["SELECT"], width=2))
+        if self._scatter is not None:
+            self._scatter.setBrush(self._nohit_brush)
+
+    def _apply_palette(self) -> None:
+        self._pal = pal = PLOT[self._dark]
+        hide = (0, 0, 0, 0)
+        self._nohit_brush = QBrush(QColor(*(pal["NOHIT"] if self._show_unhit else hide)))   # non-hit
+        self._grey_brush  = QBrush(QColor(*(pal["UNSEEN"] if self._show_unhit else hide)))  # animation: not yet hit
+        self._det_pen     = QPen(QColor(*pal["DET_EDGE"]), 0)
+        self._det_brush   = QBrush(QColor(*pal["DET_FILL"]))
+        self._title_color = pal["TITLE"]
+
+    def set_colormap(self, name: str) -> None:
+        """Sequential colour map (pyqtgraph name); takes effect on the next set_event."""
+        self._cmap_name = name
+
+    def set_unhit_visible(self, on: bool) -> None:
+        """Show / hide the PMTs without a hit (they stay clickable). Takes effect on the
+        next set_event; fiTQun maps colour every PMT fiTQun considers, so are unaffected."""
+        self._show_unhit = on
+        self._apply_palette()
+
+    def _cbar_axes(self) -> list:
+        """The colour bar is a PlotItem: ticks on one axis, the label on another."""
+        return [self._cbar.getAxis(n) for n in ("left", "right", "top", "bottom")]
+
+    def _style_axes(self, *axes) -> None:
+        col = pg.mkColor(self._pal["AXIS"])
+        for ax in axes:
+            ax.setPen(col)
+            ax.setTextPen(col)   # also recolours the axis label
 
     # ── log scale ─────────────────────────────────────────────────────────────
 
     def set_log_scale(self, on: bool) -> None:
         self._log_scale = on
 
+    def set_charge_max(self, vmax: Optional[float]) -> None:
+        """Fix the charge scale to 0 → vmax (None: each event's own range)."""
+        self._charge_max = vmax
+
     # ── geometry setup ────────────────────────────────────────────────────────
+
+    def set_title(self, text: str) -> None:
+        """Short description above the panel (compact mode only)."""
+        if self._title is not None:
+            self._title.setText(text, size="11pt", color=self._title_color)
+
+    def set_axes_visible(self, on: bool) -> None:
+        """Show / hide the z and unwrapped φ·R axes."""
+        self._plot.showAxis("bottom", on)
+        self._plot.showAxis("left", on)
 
     def set_geometry(self, geom: SKGeometry) -> None:
         self._geom = geom
@@ -81,15 +150,17 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         # Background outlines
         bx, by, bw, bh = geom.barrel_rect()
         rect = pg.QtWidgets.QGraphicsRectItem(bx, by, bw, bh)
-        rect.setPen(QPen(QColor(110, 110, 130, 160), 0))
-        rect.setBrush(QBrush(QColor(18, 18, 26)))
+        rect.setPen(self._det_pen)
+        rect.setBrush(self._det_brush)
         self._plot.addItem(rect)
+        self._det_items = [rect]
 
         for (cx, cy, cr) in geom.cap_circles():
             disk = pg.QtWidgets.QGraphicsEllipseItem(cx - cr, cy - cr, 2 * cr, 2 * cr)
-            disk.setPen(QPen(QColor(110, 110, 130, 160), 0))
-            disk.setBrush(QBrush(QColor(18, 18, 26)))
+            disk.setPen(self._det_pen)
+            disk.setBrush(self._det_brush)
             self._plot.addItem(disk)
+            self._det_items.append(disk)
 
         # Scatter — all PMTs, initially dim
         valid_ids = geom.tube_ids
@@ -98,7 +169,7 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
             pos=pos_2d,
             size=5,
             pen=None,
-            brush=_NOHIT_BRUSH,
+            brush=self._nohit_brush,
             pxMode=True,
             data=valid_ids,   # store tube_id in each spot so click handler gets it
         )
@@ -108,6 +179,7 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
 
         x0, x1, y0, y1 = geom.plot_bounds()
         self._plot.setRange(xRange=(x0, x1), yRange=(y0, y1), padding=0.01)
+        self._style_axes(self._plot.getAxis("bottom"), self._plot.getAxis("left"))
 
     # ── PMT click ─────────────────────────────────────────────────────────────
 
@@ -228,7 +300,7 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         self._selected_item = pg.ScatterPlotItem(
             pos=[[x, y]], size=14,
             symbol="o",
-            pen=pg.mkPen(color=(255, 255, 255, 230), width=2),
+            pen=pg.mkPen(color=self._pal["SELECT"], width=2),
             brush=pg.mkBrush(None),
             pxMode=True,
         )
@@ -245,8 +317,9 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         if self._scatter is None or self._geom is None:
             return
         values, valid = self._pick(charge, time, mode)
-        self._scatter.setBrush(self._make_brushes(values, valid, grey_invalid=False))
-        self._sync_cbar(values, valid, mode)
+        lo, hi = self._limits(values[valid], mode)
+        self._scatter.setBrush(self._make_brushes(values, valid, lo, hi))
+        self._sync_cbar(lo, hi, mode)
 
     # ── time-cursor render (animation) ────────────────────────────────────────
 
@@ -263,8 +336,15 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
             return
         values, valid = self._pick(charge, time, mode)
         seen = valid & np.isfinite(time[self._geom.tube_ids]) & (time[self._geom.tube_ids] <= t_cursor)
-        brushes = self._make_brushes_range(values, seen, vmin, vmax)
-        self._scatter.setBrush(brushes)
+        raw = (np.array([vmin, vmax]) if vmin is not None and vmax is not None
+               else values[seen])
+        if mode == "attn" and vmin is not None and vmax is not None:
+            # p1 / p99 of the event's attention ratio, fixed for the whole animation
+            lo, hi = ((float(attn_log(np.array(vmin))), float(attn_log(np.array(vmax))))
+                      if self._log_scale else (0.0, float(vmax)))
+        else:
+            lo, hi = self._limits(raw, mode)
+        self._scatter.setBrush(self._make_brushes_range(values, seen, lo, hi))
 
     # ── internals ─────────────────────────────────────────────────────────────
 
@@ -272,7 +352,14 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         self, charge: np.ndarray, time: np.ndarray, mode: str
     ) -> tuple[np.ndarray, np.ndarray]:
         ids = self._geom.tube_ids
-        if mode == "charge":
+        self._mode = mode
+        if mode == "attn":                       # `charge` carries the attention ratio
+            v     = charge[ids].astype(np.float32)
+            valid = v > 0
+        elif mode in FQ_MODES:                   # fiTQun map: every PMT fiTQun considers
+            v     = charge[ids].astype(np.float32)
+            valid = np.isfinite(v)
+        elif mode == "charge":
             v     = charge[ids].astype(np.float32)
             valid = v > 0
         else:
@@ -281,76 +368,74 @@ class EventDisplayWidget(pg.GraphicsLayoutWidget):
         return v, valid
 
     def _log(self, v: np.ndarray) -> np.ndarray:
+        if self._mode == "attn":
+            return attn_log(v) if self._log_scale else v
+        if self._mode in FQ_MODES:
+            return fq_transform(v, self._mode, self._log_scale)
         return np.log1p(np.maximum(v, 0.0)) if self._log_scale else v
 
-    def _log_s(self, x: float) -> float:
-        return float(np.log1p(max(x, 0.0))) if self._log_scale else float(x)
+    def _limits(self, raw: np.ndarray, mode: str) -> tuple[float, float]:
+        if mode == "attn":
+            return attn_limits(raw, self._log_scale)
+        if mode in FQ_MODES:
+            return fq_limits(raw, mode, self._log_scale)
+        fixed = self._charge_max if mode == "charge" else None
+        return color_limits(raw, fixed, self._log_scale)
 
     def _cbar_label(self, mode: str) -> str:
+        if mode == "attn":
+            base = "CLS attention / uniform"
+            return f"log10({base})" if self._log_scale else base
+        if mode in FQ_MODES:
+            base = FQ_LABELS[mode]
+            if not self._log_scale:
+                return base
+            return f"log10({base})" if mode in ("fqmu", "fqfish") else f"sign·log10(1+|{base}|)"
         base = "Charge (p.e.)" if mode == "charge" else "Time (ns)"
         return f"log(1+{base})" if self._log_scale else base
 
     def _make_brushes(
-        self, values: np.ndarray, valid: np.ndarray, grey_invalid: bool
+        self, values: np.ndarray, valid: np.ndarray, lo: float, hi: float,
+        unlit: Optional[QBrush] = None,
     ) -> list[QBrush]:
-        n   = values.size
-        out = [_NOHIT_BRUSH] * n
+        """One brush per PMT; (lo, hi) are in displayed space, values outside are clipped."""
+        out = [unlit or self._nohit_brush] * values.size
         if not valid.any():
-            return [_GREY_BRUSH] * n if grey_invalid else out
-        v    = self._log(values[valid])
-        vmin, vmax = float(v.min()), float(v.max())
-        if vmax <= vmin:
-            vmax = vmin + 1e-6
-        norm   = (v - vmin) / (vmax - vmin)
-        colors = _CMAP.map(norm, mode="qcolor")
+            return out
+        norm   = np.clip((self._log(values[valid]) - lo) / (hi - lo), 0.0, 1.0)
+        colors = self._cmap().map(norm, mode="qcolor")
         for k, i in enumerate(np.nonzero(valid)[0]):
             out[i] = QBrush(colors[k])
-        if grey_invalid:
-            for i in np.nonzero(~valid)[0]:
-                out[i] = _GREY_BRUSH
         return out
 
     def _make_brushes_range(
-        self,
-        values: np.ndarray,
-        seen:   np.ndarray,
-        vmin:   Optional[float],
-        vmax:   Optional[float],
+        self, values: np.ndarray, seen: np.ndarray, lo: float, hi: float
     ) -> list[QBrush]:
-        n   = values.size
-        out = [_GREY_BRUSH] * n
-        if not seen.any():
-            return out
-        v  = self._log(values[seen])
-        lo = self._log_s(vmin) if vmin is not None else float(v.min())
-        hi = self._log_s(vmax) if vmax is not None else float(v.max())
-        if hi <= lo:
-            hi = lo + 1e-6
-        norm   = np.clip((v - lo) / (hi - lo), 0.0, 1.0)
-        colors = _CMAP.map(norm, mode="qcolor")
-        for k, i in enumerate(np.nonzero(seen)[0]):
-            out[i] = QBrush(colors[k])
-        return out
+        return self._make_brushes(values, seen, lo, hi, unlit=self._grey_brush)
 
-    def _sync_cbar(self, values: np.ndarray, valid: np.ndarray, mode: str) -> None:
-        if valid.any():
-            v = self._log(values[valid])
-            lo, hi = float(v.min()), float(v.max())
-            if hi <= lo:
-                hi = lo + 1e-6
-        else:
-            lo, hi = 0.0, 1.0
+    def _cmap(self, mode: Optional[str] = None):
+        return _CMAP_DIV if (mode or self._mode) == "fqdnll" else colormap(self._cmap_name)
 
-        key   = (mode, self._log_scale)
+    def _sync_cbar(self, lo: float, hi: float, mode: str) -> None:
+        key   = (mode, self._log_scale, self._cmap_name)
         label = self._cbar_label(mode)
         if self._cbar is None or self._cbar_key != key:
             if self._cbar is not None:
                 self.removeItem(self._cbar)
-            self._cbar = pg.ColorBarItem(
-                values=(lo, hi), colorMap=_CMAP,
-                interactive=False, width=18, label=label,
-            )
-            self.addItem(self._cbar, row=0, col=1)
+            if self._compact:
+                self._cbar = pg.ColorBarItem(
+                    values=(lo, hi), colorMap=self._cmap(mode), interactive=False, width=10,
+                    label=label, orientation="horizontal",
+                )
+                self.addItem(self._cbar, row=1, col=0)
+            else:
+                self._cbar = pg.ColorBarItem(
+                    values=(lo, hi), colorMap=self._cmap(mode),
+                    interactive=False, width=18, label=label,
+                )
+                self.addItem(self._cbar, row=0, col=1)
+            self._cbar.axis.enableAutoSIPrefix(False)   # no "(x0.001)" on log10 ratios
+            self._style_axes(*self._cbar_axes())
             self._cbar_key = key
         else:
             self._cbar.setLevels((lo, hi))
