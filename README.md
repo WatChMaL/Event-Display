@@ -11,14 +11,23 @@ Event displays for water-Cherenkov detectors (Super-K, Hyper-K FD, WCTE), in one
 
 ## Install
 
+From the repository root, in the environment you will run it from (the `watchmal-display`
+command and `python -m watchmal_display` exist only after this step):
+
 ```bash
 pip install -e ".[gui]"          # viewer (PyQt6, pyqtgraph, PyOpenGL)
 pip install -e ".[all]"          # + plotly, matplotlib, uproot (SKDETSIM ROOT), pytest
+pip install -e . --no-deps       # an env that already has the dependencies (e.g. conda `visu`)
 ```
+
+Without installing, `PYTHONPATH=src python -m watchmal_display ...` works from the root too.
 
 The core (`numpy`, `h5py`) has no GUI dependency: readers and figures work headless.
 
 ## Viewer
+
+File names below are placeholders: give your own event file, geometry NPZ and, for the CNN
+projection, the mapping NPZ of the same detector.
 
 ```bash
 watchmal-display events.h5 -g hyperk_20inch_pmts.npz
