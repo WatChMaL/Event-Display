@@ -21,6 +21,8 @@ pip install -e . --no-deps       # an env that already has the dependencies (e.g
 ```
 
 Without installing, `PYTHONPATH=src python -m watchmal_display ...` works from the root too.
+In a container, see [docs/run_in_ml_image.md](docs/run_in_ml_image.md) (`ml_image.sif`:
+readers and figures run, the Qt viewer does not).
 
 The core (`numpy`, `h5py`) has no GUI dependency: readers and figures work headless.
 
